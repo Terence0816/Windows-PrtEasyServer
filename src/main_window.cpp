@@ -81,7 +81,7 @@ std::wstring JoinIntegerList(const std::vector<int>& values) {
 std::wstring BuildAboutText(bool traditionalChinese) {
     if (traditionalChinese) {
         return L"PrtEasyServer - Windows 網路印表機伺服器\r\n"
-               L"版本 2.0\r\n"
+               L"版本 2.1.2.0\r\n"
                L"Copyright (c) 2026 Terence0816\r\n"
                L"GitHub: https://github.com/Terence0816/Windows-PrtEasyServer\r\n\r\n"
                L"基於 PrinterOne 修改：\r\n"
@@ -92,7 +92,7 @@ std::wstring BuildAboutText(bool traditionalChinese) {
     }
 
     return L"PrtEasyServer - Windows Network Print Server\r\n"
-           L"Version 2.0\r\n"
+           L"Version 2.1.2.0\r\n"
            L"Copyright (c) 2026 Terence0816\r\n"
            L"GitHub: https://github.com/Terence0816/Windows-PrtEasyServer\r\n\r\n"
            L"Based on PrinterOne:\r\n"
@@ -105,7 +105,7 @@ std::wstring BuildAboutText(bool traditionalChinese) {
 std::wstring BuildLegacyAboutText(bool traditionalChinese) {
     if (traditionalChinese) {
         return L"PrtEasyServer - Windows 網路印表機伺服器\r\n"
-               L"版本 2.0\r\n"
+               L"版本 2.1.2.0\r\n"
                L"Copyright (c) 2026 Terence0816\r\n"
                L"GitHub: https://github.com/Terence0816/Windows-PrtEasyServer\r\n\r\n"
                L"基於 PrinterOne 修改：\r\n"
@@ -116,7 +116,7 @@ std::wstring BuildLegacyAboutText(bool traditionalChinese) {
     }
 
     return L"PrtEasyServer - Windows Network Print Server\r\n"
-           L"Version 2.0\r\n"
+           L"Version 2.1.2.0\r\n"
            L"Copyright (c) 2026 Terence0816\r\n"
            L"GitHub: https://github.com/Terence0816/Windows-PrtEasyServer\r\n\r\n"
            L"Based on PrinterOne:\r\n"
@@ -129,7 +129,7 @@ std::wstring BuildLegacyAboutText(bool traditionalChinese) {
 std::wstring BuildLegacyAboutTextEscaped(bool traditionalChinese) {
     if (traditionalChinese) {
         return L"PrtEasyServer - Windows \u7db2\u8def\u5370\u8868\u6a5f\u4f3a\u670d\u5668\r\n"
-               L"\u7248\u672c 2.0\r\n"
+               L"\u7248\u672c 2.1.2.0\r\n"
                L"Copyright (c) 2026 Terence0816\r\n"
                L"GitHub: https://github.com/Terence0816/Windows-PrtEasyServer\r\n\r\n"
                L"\u57fa\u65bc PrinterOne \u4fee\u6539\uff1a\r\n"
@@ -140,7 +140,7 @@ std::wstring BuildLegacyAboutTextEscaped(bool traditionalChinese) {
     }
 
     return L"PrtEasyServer - Windows Network Print Server\r\n"
-           L"Version 2.0\r\n"
+           L"Version 2.1.2.0\r\n"
            L"Copyright (c) 2026 Terence0816\r\n"
            L"GitHub: https://github.com/Terence0816/Windows-PrtEasyServer\r\n\r\n"
            L"Based on PrinterOne:\r\n"
@@ -694,6 +694,8 @@ void MainWindow::CreateSettingsPageControls() {
     minimizeToTrayCheck_ = ::CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
                                              0, 0, 10, 10, settingsPage_, reinterpret_cast<HMENU>(IdMinimizeToTrayCheck), instance_, nullptr);
 
+    mobilePrintEnabledCheck_ = ::CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                                                0, 0, 10, 10, settingsPage_, reinterpret_cast<HMENU>(IdMobilePrintEnabledCheck), instance_, nullptr);
     languageFrame_ = CreateGroupBox(settingsPage_, L"");
     languageLabel_ = CreateLabel(settingsPage_, L"");
     languageCombo_ = ::CreateWindowExW(WS_EX_CLIENTEDGE, WC_COMBOBOXW, L"",
@@ -715,7 +717,7 @@ void MainWindow::CreateSettingsPageControls() {
     aboutLegacyCopyrightStatic_ = CreateLabel(settingsPage_, L"");
     aboutSummaryStatic_ = CreateLabel(settingsPage_, L"", SS_LEFT);
 
-    for (HWND control : {appSettingsFrame_, minimizeToTrayCheck_, languageFrame_, languageLabel_, languageCombo_, applyLanguageButton_,
+    for (HWND control : {appSettingsFrame_, minimizeToTrayCheck_, mobilePrintEnabledCheck_, languageFrame_, languageLabel_, languageCombo_, applyLanguageButton_,
                          aboutFrame_, aboutTitleStatic_, aboutVersionStatic_, aboutCopyrightStatic_, aboutGithubLabelStatic_,
                          aboutGithubLink_, aboutLegacyHeaderStatic_, aboutLegacyUrlStatic_, aboutLegacyCopyrightStatic_, aboutSummaryStatic_}) {
         ApplyFont(control);
@@ -798,7 +800,8 @@ void MainWindow::LayoutServerPage(int width, int height) {
 void MainWindow::LayoutSettingsPage(int width, int height) {
     const int margin = 12;
     ::MoveWindow(appSettingsFrame_, 0, 0, width, 90, TRUE);
-    ::MoveWindow(minimizeToTrayCheck_, margin, 34, width - margin * 2, 24, TRUE);
+    ::MoveWindow(minimizeToTrayCheck_, margin, 28, width - margin * 2, 24, TRUE);
+    ::MoveWindow(mobilePrintEnabledCheck_, margin, 57, width - margin * 2, 24, TRUE);
 
     ::MoveWindow(languageFrame_, 0, 100, width, 90, TRUE);
     ::MoveWindow(languageLabel_, margin, 134, 150, 20, TRUE);
@@ -861,6 +864,7 @@ void MainWindow::ApplyTranslations() {
 
     ::SetWindowTextW(appSettingsFrame_, localizer_.Get(L"frame_app_settings").c_str());
     ::SetWindowTextW(minimizeToTrayCheck_, localizer_.Get(L"setting_minimize_to_tray").c_str());
+    ::SetWindowTextW(mobilePrintEnabledCheck_, localizer_.Get(L"setting_mobile_print").c_str());
     ::SetWindowTextW(languageFrame_, localizer_.Get(L"frame_language").c_str());
     ::SetWindowTextW(languageLabel_, localizer_.Get(L"label_language").c_str());
     ::SetWindowTextW(applyLanguageButton_, localizer_.Get(L"button_apply_language").c_str());
@@ -870,7 +874,9 @@ void MainWindow::ApplyTranslations() {
     ::SetWindowTextW(aboutTitleStatic_, traditionalChinese
         ? L"PrtEasyServer - Windows \u7db2\u8def\u5370\u8868\u6a5f\u4f3a\u670d\u5668"
         : L"PrtEasyServer - Windows Network Print Server");
-    ::SetWindowTextW(aboutVersionStatic_, traditionalChinese ? L"\u7248\u672c 2.0" : L"Version 2.0");
+    const std::wstring aboutVersion = (traditionalChinese ? L"\u7248\u672c " : L"Version ") +
+                                      std::wstring(kAppVersion);
+    ::SetWindowTextW(aboutVersionStatic_, aboutVersion.c_str());
     ::SetWindowTextW(aboutCopyrightStatic_, L"Copyright (c) 2026 Terence0816");
     ::SetWindowTextW(aboutGithubLabelStatic_, L"GitHub:");
     ::SetWindowTextW(aboutGithubLink_, L"https://github.com/Terence0816/Windows-PrtEasyServer");
@@ -950,6 +956,7 @@ void MainWindow::LoadConfigIntoUi() {
     const AppConfig config = server_.GetConfigCopy();
     minimizeToTray_ = config.minimizeToTray;
     ::SendMessageW(minimizeToTrayCheck_, BM_SETCHECK, minimizeToTray_ ? BST_CHECKED : BST_UNCHECKED, 0);
+    ::SendMessageW(mobilePrintEnabledCheck_, BM_SETCHECK, config.mobilePrintEnabled ? BST_CHECKED : BST_UNCHECKED, 0);
     UpdatePrinterListView(config.printers);
     SetEditText(webPortEdit_, std::to_wstring(config.webPort));
     SetSuggestedNextPrinterPort();
@@ -972,6 +979,7 @@ AppConfig MainWindow::CollectConfigFromUi(bool* ok, std::wstring* errorText) con
     config.webPort = ParsePortValue(GetWindowTextString(webPortEdit_), 80);
     config.language = localizer_.GetCurrentLanguage();
     config.minimizeToTray = (::SendMessageW(minimizeToTrayCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    config.mobilePrintEnabled = (::SendMessageW(mobilePrintEnabledCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED);
 
     if (config.webPort <= 0 || config.webPort > 65535) {
         if (ok) {
@@ -1119,7 +1127,9 @@ void MainWindow::PostLog(const std::wstring& message) {
         return;
     }
     std::wstring* text = new std::wstring(message);
-    ::PostMessageW(hwnd_, kMsgAppendLog, 0, reinterpret_cast<LPARAM>(text));
+    if (!::PostMessageW(hwnd_, kMsgAppendLog, 0, reinterpret_cast<LPARAM>(text))) {
+        delete text;
+    }
 }
 
 void MainWindow::UpdateStatus() {
@@ -1317,6 +1327,7 @@ void MainWindow::OnApplyLanguage() {
     }
     config.language = newLanguage;
     config.minimizeToTray = (::SendMessageW(minimizeToTrayCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    config.mobilePrintEnabled = (::SendMessageW(mobilePrintEnabledCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED);
     server_.UpdateConfig(config);
     if (!server_.SaveConfig()) {
         ::MessageBoxW(hwnd_, localizer_.Get(L"message_language_save_failed").c_str(), localizer_.Get(L"app_title").c_str(), MB_ICONERROR | MB_OK);
@@ -1446,3 +1457,9 @@ void MainWindow::QuitApplication() {
     quitRequested_ = true;
     ::PostMessageW(hwnd_, WM_CLOSE, 0, 0);
 }
+
+
+
+
+
+

@@ -49,13 +49,14 @@ StringMap BuildBaseEnglishStrings() {
         {L"test_intro", L"Use localhost to verify the RAW listener for one configured port."},
         {L"frame_app_settings", L"Application Settings"},
         {L"setting_minimize_to_tray", L"Minimize to the system tray when closing the window"},
+        {L"setting_mobile_print", L"Enable AirPrint / Android IPP (restart server after changing)"},
         {L"frame_language", L"Language"},
         {L"label_language", L"Interface language"},
         {L"button_apply_language", L"Apply language"},
         {L"language_option_tw", L"Traditional Chinese"},
         {L"language_option_en", L"English"},
         {L"frame_about", L"About"},
-        {L"about_text", L"PrtEasyServer - Windows Network Print Server\r\nVersion 2.0.0\r\n\r\nC++ x64 edition for Windows 7 / 10 / 11.\r\nSupports RAW 9100 print sharing and a built-in setup web page."},
+        {L"about_text", L"PrtEasyServer - Windows Network Print Server\r\nVersion 2.1.2.0\r\n\r\nC++ x64 edition for Windows 7 / 10 / 11.\r\nSupports RAW 9100, AirPrint, Android IPP printing, and a built-in setup web page."},
         {L"tray_show_window", L"Show Window"},
         {L"tray_hide_window", L"Hide Window"},
         {L"tray_quit", L"Quit"},
@@ -170,13 +171,14 @@ StringMap BuildBaseTraditionalChineseStrings() {
         {L"test_intro", L"測試工具固定連到 localhost，用來驗證某個 RAW 監聽埠是否可用。"},
         {L"frame_app_settings", L"應用程式設定"},
         {L"setting_minimize_to_tray", L"關閉視窗時縮小到系統匣"},
+        {L"setting_mobile_print", L"啟用 AirPrint / Android 手機列印（變更後請重新啟動伺服器）"},
         {L"frame_language", L"語系"},
         {L"label_language", L"介面語言"},
         {L"button_apply_language", L"套用語言"},
         {L"language_option_tw", L"繁體中文"},
         {L"language_option_en", L"English"},
         {L"frame_about", L"關於"},
-        {L"about_text", L"PrtEasyServer - Windows 網路印表機伺服器\r\n版本 2.0.0\r\n\r\nC++ x64 版本，支援 Windows 7 / 10 / 11。\r\n提供 RAW 9100 列印分享與內建安裝設定網頁。"},
+        {L"about_text", L"PrtEasyServer - Windows 網路印表機伺服器\r\n版本 2.1.2.0\r\n\r\nC++ x64 版本，支援 Windows 7 / 10 / 11。\r\n提供 RAW 9100、AirPrint、Android IPP 列印與內建設定網頁。"},
         {L"tray_show_window", L"顯示視窗"},
         {L"tray_hide_window", L"隱藏視窗"},
         {L"tray_quit", L"結束程式"},
@@ -513,3 +515,9 @@ const LocalizationManager::StringMap& LocalizationManager::GetBuiltInBundle(cons
     static const StringMap traditionalChinese = BuildDefaultTraditionalChineseStrings();
     return NormalizeLanguageCode(code) == L"tw" ? traditionalChinese : english;
 }
+
+
+
+
+
+

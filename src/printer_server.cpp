@@ -2,9 +2,33 @@
 
 #include "localization.h"
 
+#include <objidl.h>
+#include <gdiplus.h>
 #include <winreg.h>
+#include <climits>
+#include <cctype>
+#include <cstring>
 
 namespace {
+
+constexpr std::size_t kMaxRawJobBytes = 256U * 1024U * 1024U;
+constexpr std::size_t kMaxHttpRequestBytes = 64U * 1024U * 1024U;
+constexpr std::size_t kMaxConcurrentClients = 32;
+constexpr int kClientTimeoutMs = 120000;
+
+// Use the actual accepted TCP peer, not a client-supplied HTTP header.
+std::wstring ClientIpLabel(const sockaddr_in& clientAddress) {
+    char addressBuffer[64] = {};
+    if (::InetNtopA(AF_INET, &clientAddress.sin_addr, addressBuffer, sizeof(addressBuffer)) == nullptr) {
+        return L"Unknown-IP";
+    }
+    return Utf8ToWide(addressBuffer);
+}
+
+// Put the IP first so it remains visible even when the queue column is narrow.
+std::wstring BuildPrintJobName(const std::wstring& clientIp, const wchar_t* originalName) {
+    return clientIp + L" - " + originalName;
+}
 
 std::wstring SanitizeToken(const std::wstring& value) {
     std::wstring output;
@@ -60,7 +84,9 @@ std::wstring GetExecutablePath() {
 bool SendAll(SOCKET socketHandle, const char* data, std::size_t size) {
     std::size_t sent = 0;
     while (sent < size) {
-        const int result = ::send(socketHandle, data + sent, static_cast<int>(size - sent), 0);
+        const std::size_t remaining = size - sent;
+        const int chunk = static_cast<int>(std::min<std::size_t>(remaining, INT_MAX));
+        const int result = ::send(socketHandle, data + sent, chunk, 0);
         if (result <= 0) {
             return false;
         }
@@ -166,7 +192,27 @@ std::string BuildHttpHeaderLine(const std::string& key, const std::string& value
     return key + ": " + value + "\r\n";
 }
 
-std::string ReadHttpRequest(SOCKET socketHandle) {
+std::size_t ParseContentLength(const std::string& headers) {
+    std::string lower = headers;
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char ch) {
+        return static_cast<char>(std::tolower(ch));
+    });
+    const std::string key = "content-length:";
+    const std::size_t position = lower.find(key);
+    if (position == std::string::npos) {
+        return 0;
+    }
+    const std::size_t valueStart = position + key.size();
+    const std::size_t valueEnd = lower.find("\r\n", valueStart);
+    const std::string value = Trim(lower.substr(valueStart, valueEnd - valueStart));
+    if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos) {
+        return 0;
+    }
+    const unsigned long long parsed = _strtoui64(value.c_str(), nullptr, 10);
+    return parsed > kMaxHttpRequestBytes ? kMaxHttpRequestBytes + 1 : static_cast<std::size_t>(parsed);
+}
+
+std::string ReadHttpRequest(SOCKET socketHandle, std::size_t* headerEnd, bool* tooLarge) {
     std::string request;
     request.reserve(4096);
     char buffer[2048] = {};
@@ -177,12 +223,344 @@ std::string ReadHttpRequest(SOCKET socketHandle) {
         }
         request.append(buffer, buffer + received);
     }
+    const std::size_t split = request.find("\r\n\r\n");
+    if (split == std::string::npos) {
+        return std::string();
+    }
+    *headerEnd = split + 4;
+    std::string lowerHeaders = request.substr(0, *headerEnd);
+    std::transform(lowerHeaders.begin(), lowerHeaders.end(), lowerHeaders.begin(), [](unsigned char ch) {
+        return static_cast<char>(std::tolower(ch));
+    });
+    if (lowerHeaders.find("expect: 100-continue") != std::string::npos) {
+        static const char continueResponse[] = "HTTP/1.1 100 Continue\r\n\r\n";
+        SendAll(socketHandle, continueResponse, sizeof(continueResponse) - 1);
+    }
+    if (lowerHeaders.find("transfer-encoding: chunked") != std::string::npos) {
+        std::string encoded = request.substr(*headerEnd);
+        std::string decoded;
+        std::size_t position = 0;
+        while (true) {
+            std::size_t lineEnd = encoded.find("\r\n", position);
+            while (lineEnd == std::string::npos) {
+                const int received = ::recv(socketHandle, buffer, sizeof(buffer), 0);
+                if (received <= 0) return std::string();
+                encoded.append(buffer, buffer + received);
+                lineEnd = encoded.find("\r\n", position);
+            }
+            std::string sizeText = encoded.substr(position, lineEnd - position);
+            const std::size_t extension = sizeText.find(';');
+            if (extension != std::string::npos) sizeText.resize(extension);
+            char* end = nullptr;
+            const unsigned long long chunkSize = std::strtoull(sizeText.c_str(), &end, 16);
+            if (end == sizeText.c_str() || *end != '\0' || chunkSize > kMaxHttpRequestBytes - decoded.size()) {
+                *tooLarge = chunkSize > kMaxHttpRequestBytes - decoded.size();
+                return std::string();
+            }
+            position = lineEnd + 2;
+            while (encoded.size() < position + chunkSize + 2) {
+                const int received = ::recv(socketHandle, buffer, sizeof(buffer), 0);
+                if (received <= 0) return std::string();
+                encoded.append(buffer, buffer + received);
+            }
+            if (chunkSize == 0) break;
+            decoded.append(encoded, position, static_cast<std::size_t>(chunkSize));
+            position += static_cast<std::size_t>(chunkSize) + 2;
+        }
+        request.resize(*headerEnd);
+        request += decoded;
+        return request;
+    }
+    const std::size_t contentLength = ParseContentLength(request.substr(0, *headerEnd));
+    if (contentLength > kMaxHttpRequestBytes) {
+        *tooLarge = true;
+        return request;
+    }
+    const std::size_t expectedSize = *headerEnd + contentLength;
+    while (request.size() < expectedSize) {
+        const std::size_t remaining = expectedSize - request.size();
+        const int received = ::recv(socketHandle, buffer,
+                                    static_cast<int>(std::min<std::size_t>(sizeof(buffer), remaining)), 0);
+        if (received <= 0) {
+            return std::string();
+        }
+        request.append(buffer, buffer + received);
+    }
     return request;
+}
+
+void AppendIppU16(std::string& output, unsigned short value) {
+    output.push_back(static_cast<char>((value >> 8) & 0xFF));
+    output.push_back(static_cast<char>(value & 0xFF));
+}
+
+void AppendIppU32(std::string& output, unsigned long value) {
+    output.push_back(static_cast<char>((value >> 24) & 0xFF));
+    output.push_back(static_cast<char>((value >> 16) & 0xFF));
+    output.push_back(static_cast<char>((value >> 8) & 0xFF));
+    output.push_back(static_cast<char>(value & 0xFF));
+}
+
+void AppendIppAttribute(std::string& output, unsigned char tag, const std::string& name, const std::string& value) {
+    output.push_back(static_cast<char>(tag));
+    AppendIppU16(output, static_cast<unsigned short>(name.size()));
+    output.append(name);
+    AppendIppU16(output, static_cast<unsigned short>(value.size()));
+    output.append(value);
+}
+
+void AppendIppIntegerAttribute(std::string& output, unsigned char tag, const std::string& name, unsigned long value) {
+    output.push_back(static_cast<char>(tag));
+    AppendIppU16(output, static_cast<unsigned short>(name.size()));
+    output.append(name);
+    AppendIppU16(output, 4);
+    AppendIppU32(output, value);
+}
+
+void AppendIppBooleanAttribute(std::string& output, const std::string& name, bool value) {
+    output.push_back(0x22);
+    AppendIppU16(output, static_cast<unsigned short>(name.size()));
+    output.append(name);
+    AppendIppU16(output, 1);
+    output.push_back(value ? 1 : 0);
+}
+
+void AppendIppRangeAttribute(std::string& output, const std::string& name, unsigned long lower, unsigned long upper) {
+    output.push_back(0x33);
+    AppendIppU16(output, static_cast<unsigned short>(name.size()));
+    output.append(name);
+    AppendIppU16(output, 8);
+    AppendIppU32(output, lower);
+    AppendIppU32(output, upper);
+}
+
+void AppendIppResolutionAttribute(std::string& output, const std::string& name, unsigned long dpi) {
+    output.push_back(0x32);
+    AppendIppU16(output, static_cast<unsigned short>(name.size()));
+    output.append(name);
+    AppendIppU16(output, 9);
+    AppendIppU32(output, dpi);
+    AppendIppU32(output, dpi);
+    output.push_back(3);  // dots-per-inch
+}
+
+void AppendDnsU16(std::string& output, unsigned short value) {
+    AppendIppU16(output, value);
+}
+
+void AppendDnsU32(std::string& output, unsigned long value) {
+    AppendIppU32(output, value);
+}
+
+void AppendDnsName(std::string& output, const std::string& name) {
+    std::size_t start = 0;
+    while (start < name.size()) {
+        const std::size_t dot = name.find('.', start);
+        const std::size_t length = (dot == std::string::npos ? name.size() : dot) - start;
+        output.push_back(static_cast<char>(std::min<std::size_t>(length, 63)));
+        output.append(name, start, std::min<std::size_t>(length, 63));
+        if (dot == std::string::npos) break;
+        start = dot + 1;
+    }
+    output.push_back('\0');
+}
+
+void AppendDnsRecord(std::string& output,
+                     const std::string& name,
+                     unsigned short type,
+                     unsigned short recordClass,
+                     const std::string& data) {
+    AppendDnsName(output, name);
+    AppendDnsU16(output, type);
+    AppendDnsU16(output, recordClass);
+    AppendDnsU32(output, 120);
+    AppendDnsU16(output, static_cast<unsigned short>(data.size()));
+    output.append(data);
+}
+
+std::string MakePrinterUuid(const WebPrinterEntry& entry) {
+    const std::string seed = WideToUtf8(entry.hostName + L"|" + entry.printerName) + "|" + std::to_string(entry.index);
+    std::uint64_t first = 1469598103934665603ULL;
+    std::uint64_t second = 1099511628211ULL;
+    for (unsigned char ch : seed) {
+        first = (first ^ ch) * 1099511628211ULL;
+        second = (second + ch) * 1469598103934665603ULL;
+    }
+    char uuid[64] = {};
+    sprintf_s(uuid, "%08x-%04x-%04x-%04x-%012llx",
+              static_cast<unsigned int>(first >> 32),
+              static_cast<unsigned int>((first >> 16) & 0xFFFF),
+              static_cast<unsigned int>((first & 0x0FFF) | 0x4000),
+              static_cast<unsigned int>(((second >> 48) & 0x3FFF) | 0x8000),
+              static_cast<unsigned long long>(second & 0x0000FFFFFFFFFFFFULL));
+    return uuid;
+}
+
+std::string MakeMdnsResponse(const WebPrinterEntry& entry, int webPort, const std::string& browseService) {
+    std::string packet;
+    AppendDnsU16(packet, 0);
+    AppendDnsU16(packet, 0x8400);
+    AppendDnsU16(packet, 0);
+    AppendDnsU16(packet, 1);
+    AppendDnsU16(packet, 0);
+    AppendDnsU16(packet, 3);
+
+    const std::string safeName = ReplaceAll(WideToUtf8(entry.printerName), ".", "_");
+    const bool flagship = browseService == "_printer._tcp.local";
+    const std::string instance = safeName + (flagship ? "._printer._tcp.local" : "._ipp._tcp.local");
+    const std::string host = WideToUtf8(entry.hostName) + ".local";
+    const std::string uuid = MakePrinterUuid(entry);
+
+    std::string ptr;
+    AppendDnsName(ptr, instance);
+    AppendDnsRecord(packet, browseService, 12, 1, ptr);
+
+    // Apple 會檢查 PTR 的附加記錄；每台分開回覆也可避免多印表機時 UDP 封包被分割。
+    std::string srv;
+    AppendDnsU16(srv, 0);
+    AppendDnsU16(srv, 0);
+    AppendDnsU16(srv, flagship ? 0 : static_cast<unsigned short>(webPort));
+    AppendDnsName(srv, host);
+    AppendDnsRecord(packet, instance, 33, 0x8001, srv);
+
+    std::string txt;
+    if (!flagship) {
+        const std::vector<std::string> txtValues = {
+            "txtvers=1", "qtotal=1", "rp=ipp/" + std::to_string(entry.index),
+            "ty=" + WideToUtf8(entry.driverName), "product=(" + WideToUtf8(entry.driverName) + ")",
+            "pdl=image/urf,image/jpeg,image/png", "URF=W8,SRGB24,CP1,RS300",
+            "note=PrtEasyServer", "Color=T", "Duplex=F", "air=none", "priority=50", "kind=document", "PaperMax=isoA4-A4",
+            "adminurl=http://" + WideToUtf8(entry.hostIp) + ":" + std::to_string(webPort) + "/",
+            "UUID=" + uuid, "Copies=F", "Collate=F", "Scan=F", "Fax=F"
+        };
+        for (const std::string& value : txtValues) {
+            txt.push_back(static_cast<char>(std::min<std::size_t>(value.size(), 255)));
+            txt.append(value, 0, std::min<std::size_t>(value.size(), 255));
+        }
+    }
+    AppendDnsRecord(packet, instance, 16, 0x8001, txt);
+
+    std::string address(4, '\0');
+    IN_ADDR ipv4{};
+    if (::InetPtonA(AF_INET, WideToUtf8(entry.hostIp).c_str(), &ipv4) == 1) {
+        std::memcpy(&address[0], &ipv4, 4);
+    }
+    AppendDnsRecord(packet, host, 1, 0x8001, address);
+    return packet;
+}
+
+std::wstring FindLocalIPv4ForPeer(const sockaddr_in& peer) {
+    ULONG size = 0;
+    const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    ::GetAdaptersAddresses(AF_INET, flags, nullptr, nullptr, &size);
+    std::vector<unsigned char> buffer(size);
+    auto* adapters = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
+    if (::GetAdaptersAddresses(AF_INET, flags, nullptr, adapters, &size) != NO_ERROR) return GetLocalIPv4Address();
+
+    const ULONG peerAddress = ntohl(peer.sin_addr.s_addr);
+    for (auto* adapter = adapters; adapter != nullptr; adapter = adapter->Next) {
+        if (adapter->OperStatus != IfOperStatusUp || adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+        for (auto* unicast = adapter->FirstUnicastAddress; unicast != nullptr; unicast = unicast->Next) {
+            if (!unicast->Address.lpSockaddr || unicast->Address.lpSockaddr->sa_family != AF_INET) continue;
+            const auto* local = reinterpret_cast<const sockaddr_in*>(unicast->Address.lpSockaddr);
+            const ULONG localAddress = ntohl(local->sin_addr.s_addr);
+            const ULONG prefix = std::min<ULONG>(unicast->OnLinkPrefixLength, 32);
+            const ULONG mask = prefix == 0 ? 0 : (0xFFFFFFFFUL << (32 - prefix));
+            if ((peerAddress & mask) != (localAddress & mask)) continue;
+            wchar_t text[64] = {};
+            if (::InetNtopW(AF_INET, &local->sin_addr, text, _countof(text))) return text;
+        }
+    }
+    return GetLocalIPv4Address();
+}
+
+std::vector<IN_ADDR> EnumerateLocalIPv4Addresses() {
+    ULONG size = 0;
+    const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    ::GetAdaptersAddresses(AF_INET, flags, nullptr, nullptr, &size);
+    std::vector<unsigned char> buffer(size);
+    auto* adapters = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
+    std::vector<IN_ADDR> result;
+    if (::GetAdaptersAddresses(AF_INET, flags, nullptr, adapters, &size) != NO_ERROR) return result;
+    for (auto* adapter = adapters; adapter != nullptr; adapter = adapter->Next) {
+        if (adapter->OperStatus != IfOperStatusUp || adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+        for (auto* unicast = adapter->FirstUnicastAddress; unicast != nullptr; unicast = unicast->Next) {
+            if (!unicast->Address.lpSockaddr || unicast->Address.lpSockaddr->sa_family != AF_INET) continue;
+            const IN_ADDR address = reinterpret_cast<const sockaddr_in*>(unicast->Address.lpSockaddr)->sin_addr;
+            const ULONG hostOrder = ntohl(address.s_addr);
+            if ((hostOrder >> 24) == 127 || (hostOrder >> 16) == 0xA9FE) continue;
+            const auto duplicate = std::find_if(result.begin(), result.end(), [&address](const IN_ADDR& existing) {
+                return existing.s_addr == address.s_addr;
+            });
+            if (duplicate == result.end()) result.push_back(address);
+        }
+    }
+    return result;
+}
+
+std::string RequestedMdnsService(const std::string& query) {
+    if (query.find("_universal") != std::string::npos) return "_universal._sub._ipp._tcp.local";
+    if (query.find("_print") != std::string::npos && query.find("_sub") != std::string::npos) return "_print._sub._ipp._tcp.local";
+    if (query.find("_printer") != std::string::npos) return "_printer._tcp.local";
+    return "_ipp._tcp.local";
+}
+
+std::string ReadIppStringAttribute(const std::string& body, const std::string& wantedName, std::size_t* documentOffset) {
+    std::size_t position = 8;
+    std::string currentName;
+    while (position < body.size()) {
+        const unsigned char tag = static_cast<unsigned char>(body[position++]);
+        if (tag == 0x03) {
+            if (documentOffset) {
+                *documentOffset = position;
+            }
+            return std::string();
+        }
+        if (tag <= 0x0F) {
+            continue;
+        }
+        if (position + 2 > body.size()) break;
+        const std::size_t nameLength = (static_cast<unsigned char>(body[position]) << 8) |
+                                       static_cast<unsigned char>(body[position + 1]);
+        position += 2;
+        if (position + nameLength + 2 > body.size()) break;
+        if (nameLength > 0) currentName.assign(body.data() + position, nameLength);
+        position += nameLength;
+        const std::size_t valueLength = (static_cast<unsigned char>(body[position]) << 8) |
+                                        static_cast<unsigned char>(body[position + 1]);
+        position += 2;
+        if (position + valueLength > body.size()) break;
+        if (currentName == wantedName) return body.substr(position, valueLength);
+        position += valueLength;
+    }
+    return std::string();
 }
 
 std::string DetectRawDataDescription(const std::vector<unsigned char>& data) {
     if (data.empty()) {
         return "empty";
+    }
+    if (data.size() >= 44 &&
+        data[0] == 0x01 && data[1] == 0x00 && data[2] == 0x00 && data[3] == 0x00 &&
+        data[40] == 0x20 && data[41] == 0x45 && data[42] == 0x4D && data[43] == 0x46) {
+        return "EMF";
+    }
+    if (data.size() >= 9 &&
+        data[0] == 0x1B && data[1] == '%' && data[2] == '-' &&
+        data[3] == '1' && data[4] == '2' && data[5] == '3' &&
+        data[6] == '4' && data[7] == '5' && data[8] == 'X') {
+        const std::size_t inspectSize = std::min<std::size_t>(data.size(), 4096);
+        const std::string header(reinterpret_cast<const char*>(data.data()), inspectSize);
+        if (header.find("ENTER LANGUAGE = QPDL") != std::string::npos ||
+            header.find("ENTER LANGUAGE=QPDL") != std::string::npos) {
+            return "QPDL/Samsung SPL";
+        }
+        if (header.find("ENTER LANGUAGE = PCL") != std::string::npos ||
+            header.find("ENTER LANGUAGE=PCL") != std::string::npos ||
+            header.find("@PJL") != std::string::npos) {
+            return "PCL/PJL";
+        }
+        return "PJL";
     }
     if (data.size() >= 2 && data[0] == 0x1B && data[1] == 0x25) {
         return "PCL/PJL";
@@ -197,6 +575,169 @@ std::string DetectRawDataDescription(const std::vector<unsigned char>& data) {
         return "ESC/P";
     }
     return "RAW";
+}
+
+std::wstring NormalizeDatatypeValue(const std::wstring& value) {
+    return ToLowerCopy(Trim(value));
+}
+
+bool IsEmfDatatype(const std::wstring& datatype) {
+    return NormalizeDatatypeValue(datatype).find(L"emf") != std::wstring::npos;
+}
+
+std::wstring FindMatchingDatatype(const std::vector<std::wstring>& supportedDatatypes,
+                                  const std::vector<std::wstring>& candidates) {
+    for (const std::wstring& candidate : candidates) {
+        const std::wstring normalizedCandidate = NormalizeDatatypeValue(candidate);
+        if (normalizedCandidate.empty()) {
+            continue;
+        }
+        for (const std::wstring& supported : supportedDatatypes) {
+            if (NormalizeDatatypeValue(supported) == normalizedCandidate) {
+                return supported;
+            }
+        }
+    }
+    return std::wstring();
+}
+
+std::wstring FindFirstNonEmfDatatype(const std::vector<std::wstring>& supportedDatatypes) {
+    for (const std::wstring& supported : supportedDatatypes) {
+        if (!Trim(supported).empty() && !IsEmfDatatype(supported)) {
+            return supported;
+        }
+    }
+    return std::wstring();
+}
+
+unsigned long ReadBigEndianU32(const std::vector<unsigned char>& data, std::size_t offset) {
+    return (static_cast<unsigned long>(data[offset]) << 24) |
+           (static_cast<unsigned long>(data[offset + 1]) << 16) |
+           (static_cast<unsigned long>(data[offset + 2]) << 8) |
+           static_cast<unsigned long>(data[offset + 3]);
+}
+
+bool PrintUrfDocument(const std::vector<unsigned char>& data,
+                      const std::wstring& printerName,
+                      const std::wstring& clientIp,
+                      std::wstring* errorText) {
+    if (data.size() < 12 || std::memcmp(data.data(), "UNIRAST\0", 8) != 0) {
+        if (errorText) *errorText = L"Invalid AirPrint URF header.";
+        return false;
+    }
+    const unsigned long pageCount = ReadBigEndianU32(data, 8);
+    if (pageCount == 0 || pageCount > 1000) {
+        if (errorText) *errorText = L"Invalid AirPrint URF page count.";
+        return false;
+    }
+
+    HDC printerDc = ::CreateDCW(L"WINSPOOL", printerName.c_str(), nullptr, nullptr);
+    if (!printerDc) {
+        if (errorText) *errorText = L"Unable to open the selected printer.";
+        return false;
+    }
+    DOCINFOW docInfo{};
+    docInfo.cbSize = sizeof(docInfo);
+    const std::wstring docName = BuildPrintJobName(clientIp, L"PrtEasyServer AirPrint Job");
+    docInfo.lpszDocName = docName.c_str();
+    if (::StartDocW(printerDc, &docInfo) <= 0) {
+        ::DeleteDC(printerDc);
+        if (errorText) *errorText = L"Unable to start the AirPrint document.";
+        return false;
+    }
+
+    bool ok = true;
+    std::size_t offset = 12;
+    for (unsigned long page = 0; page < pageCount && ok; ++page) {
+        if (offset + 32 > data.size()) { ok = false; break; }
+        const unsigned int bitsPerPixel = data[offset];
+        const unsigned long width = ReadBigEndianU32(data, offset + 12);
+        const unsigned long height = ReadBigEndianU32(data, offset + 16);
+        offset += 32;
+        const std::size_t bytesPerPixel = bitsPerPixel / 8;
+        if ((bitsPerPixel != 8 && bitsPerPixel != 24 && bitsPerPixel != 32) ||
+            width == 0 || height == 0 || width > 20000 || height > 20000) {
+            ok = false;
+            break;
+        }
+        const std::size_t rowBytes = static_cast<std::size_t>(width) * bytesPerPixel;
+        if (rowBytes > kMaxHttpRequestBytes || height > kMaxHttpRequestBytes / rowBytes) { ok = false; break; }
+        std::vector<unsigned char> pixels(rowBytes * height);
+        unsigned long row = 0;
+        while (row < height && ok) {
+            if (offset >= data.size()) { ok = false; break; }
+            const unsigned int lineCopies = static_cast<unsigned int>(data[offset++]) + 1;
+            std::vector<unsigned char> line(rowBytes, 0xFF);
+            std::size_t column = 0;
+            while (column < rowBytes && ok) {
+                if (offset >= data.size()) { ok = false; break; }
+                const unsigned int control = data[offset++];
+                if (control <= 127) {
+                    if (offset + bytesPerPixel > data.size()) { ok = false; break; }
+                    const unsigned int count = control + 1;
+                    for (unsigned int i = 0; i < count && column < rowBytes; ++i) {
+                        for (std::size_t b = 0; b < bytesPerPixel && column < rowBytes; ++b) {
+                            line[column++] = data[offset + bytesPerPixel - b - 1];
+                        }
+                    }
+                    offset += bytesPerPixel;
+                } else if (control == 128) {
+                    column = rowBytes;
+                } else {
+                    const std::size_t count = 257 - control;
+                    const std::size_t length = count * bytesPerPixel;
+                    if (offset + length > data.size()) { ok = false; break; }
+                    for (std::size_t i = 0; i < length && column < rowBytes; i += bytesPerPixel) {
+                        for (std::size_t b = 0; b < bytesPerPixel && column < rowBytes; ++b) {
+                            line[column++] = data[offset + i + bytesPerPixel - b - 1];
+                        }
+                    }
+                    offset += length;
+                }
+            }
+            for (unsigned int copy = 0; copy < lineCopies && row < height; ++copy, ++row) {
+                std::memcpy(pixels.data() + static_cast<std::size_t>(row) * rowBytes, line.data(), rowBytes);
+            }
+        }
+        if (!ok || ::StartPage(printerDc) <= 0) { ok = false; break; }
+
+        const std::size_t dibStride = (static_cast<std::size_t>(width) * 3 + 3) & ~std::size_t(3);
+        std::vector<unsigned char> dib(dibStride * height, 0xFF);
+        for (unsigned long y = 0; y < height; ++y) {
+            const unsigned char* source = pixels.data() + static_cast<std::size_t>(y) * rowBytes;
+            unsigned char* target = dib.data() + static_cast<std::size_t>(y) * dibStride;
+            for (unsigned long x = 0; x < width; ++x) {
+                if (bitsPerPixel == 8) {
+                    target[x * 3] = target[x * 3 + 1] = target[x * 3 + 2] = source[x];
+                } else {
+                    target[x * 3] = source[x * bytesPerPixel + 2];
+                    target[x * 3 + 1] = source[x * bytesPerPixel + 1];
+                    target[x * 3 + 2] = source[x * bytesPerPixel];
+                }
+            }
+        }
+        BITMAPINFO bitmapInfo{};
+        bitmapInfo.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bitmapInfo.bmiHeader.biWidth = static_cast<LONG>(width);
+        bitmapInfo.bmiHeader.biHeight = -static_cast<LONG>(height);
+        bitmapInfo.bmiHeader.biPlanes = 1;
+        bitmapInfo.bmiHeader.biBitCount = 24;
+        bitmapInfo.bmiHeader.biCompression = BI_RGB;
+        const int pageWidth = ::GetDeviceCaps(printerDc, HORZRES);
+        const int pageHeight = ::GetDeviceCaps(printerDc, VERTRES);
+        const double scale = std::min(static_cast<double>(pageWidth) / width,
+                                      static_cast<double>(pageHeight) / height);
+        const int drawWidth = static_cast<int>(width * scale);
+        const int drawHeight = static_cast<int>(height * scale);
+        ok = ::StretchDIBits(printerDc, (pageWidth - drawWidth) / 2, (pageHeight - drawHeight) / 2,
+                             drawWidth, drawHeight, 0, 0, static_cast<int>(width), static_cast<int>(height),
+                             dib.data(), &bitmapInfo, DIB_RGB_COLORS, SRCCOPY) != GDI_ERROR;
+        ::EndPage(printerDc);
+    }
+    if (ok) ::EndDoc(printerDc); else ::AbortDoc(printerDc);
+    ::DeleteDC(printerDc);
+    if (!ok && errorText) *errorText = L"Unable to decode or print the AirPrint URF document.";
+    return ok;
 }
 
 bool IsWindowsInfDirectory(const std::wstring& folderPath) {
@@ -382,11 +923,35 @@ PrinterServer::PrinterServer(std::function<void(const std::wstring&)> logCallbac
       config_(configStore_.Load()) {
     WSADATA wsaData{};
     ::WSAStartup(MAKEWORD(2, 2), &wsaData);
+    Gdiplus::GdiplusStartupInput gdiplusInput;
+    Gdiplus::GdiplusStartup(&gdiplusToken_, &gdiplusInput, nullptr);
 }
 
 PrinterServer::~PrinterServer() {
     Stop();
+    if (gdiplusToken_ != 0) {
+        Gdiplus::GdiplusShutdown(gdiplusToken_);
+    }
     ::WSACleanup();
+}
+
+bool PrinterServer::RegisterClientSocket(SOCKET socketHandle) {
+    std::lock_guard<std::mutex> lock(clientsMutex_);
+    if (stopRequested_ || clientSockets_.size() >= kMaxConcurrentClients) {
+        return false;
+    }
+    clientSockets_.insert(socketHandle);
+    return true;
+}
+
+void PrinterServer::ReleaseClientSocket(SOCKET socketHandle) {
+    ::shutdown(socketHandle, SD_BOTH);
+    ::closesocket(socketHandle);
+    {
+        std::lock_guard<std::mutex> lock(clientsMutex_);
+        clientSockets_.erase(socketHandle);
+    }
+    clientsStopped_.notify_all();
 }
 
 AppConfig PrinterServer::GetConfigCopy() const {
@@ -492,11 +1057,56 @@ PrinterDetails PrinterServer::QueryPrinterDetails(const std::wstring& printerNam
             if (info->pPortName) {
                 details.printerPortName = info->pPortName;
             }
+            if (info->pPrintProcessor) {
+                details.printProcessorName = info->pPrintProcessor;
+            }
+            if (info->pDatatype) {
+                details.defaultDatatype = info->pDatatype;
+            }
         }
     }
 
     ::ClosePrinter(printerHandle);
     return details;
+}
+
+std::vector<std::wstring> PrinterServer::EnumeratePrinterDatatypes(const std::wstring& printerName) const {
+    const PrinterDetails details = QueryPrinterDetails(printerName);
+    const std::wstring printProcessor = Trim(details.printProcessorName);
+    if (printProcessor.empty()) {
+        return {};
+    }
+
+    DWORD needed = 0;
+    DWORD returned = 0;
+    ::EnumPrintProcessorDatatypesW(nullptr, const_cast<LPWSTR>(printProcessor.c_str()), 1, nullptr, 0, &needed, &returned);
+    if (needed == 0) {
+        return {};
+    }
+
+    std::vector<unsigned char> buffer(needed);
+    if (!::EnumPrintProcessorDatatypesW(nullptr,
+                                        const_cast<LPWSTR>(printProcessor.c_str()),
+                                        1,
+                                        buffer.data(),
+                                        needed,
+                                        &needed,
+                                        &returned)) {
+        return {};
+    }
+
+    DATATYPES_INFO_1W* entries = reinterpret_cast<DATATYPES_INFO_1W*>(buffer.data());
+    std::vector<std::wstring> datatypes;
+    datatypes.reserve(returned);
+    for (DWORD i = 0; i < returned; ++i) {
+        if (entries[i].pName != nullptr) {
+            const std::wstring datatype = Trim(entries[i].pName);
+            if (!datatype.empty()) {
+                datatypes.push_back(datatype);
+            }
+        }
+    }
+    return datatypes;
 }
 
 std::vector<WebPrinterEntry> PrinterServer::BuildWebEntries() const {
@@ -541,6 +1151,7 @@ bool PrinterServer::EnsureFirewallPortRule(int port, const std::wstring& ruleNam
     command += ruleName;
     command += L"\" dir=in action=allow protocol=TCP localport=";
     command += std::to_wstring(port);
+    command += L" profile=private";
 
     DWORD exitCode = 0;
     std::wstring output;
@@ -570,6 +1181,11 @@ void PrinterServer::EnsureFirewallRules() const {
         EnsureFirewallPortRule(printer.port, FormatString(L"%s RAW %d", kAppDisplayName, printer.port));
     }
     EnsureFirewallPortRule(GetWebPort(), FormatString(L"%s WEB %d", kAppDisplayName, GetWebPort()));
+    DWORD exitCode = 0;
+    RunHiddenProcess(L"netsh advfirewall firewall delete rule name=\"PrtEasyServer mDNS\" protocol=UDP localport=5353", &exitCode, nullptr);
+    if (GetConfigCopy().mobilePrintEnabled) {
+        RunHiddenProcess(L"netsh advfirewall firewall add rule name=\"PrtEasyServer mDNS\" dir=in action=allow protocol=UDP localport=5353 profile=private", &exitCode, nullptr);
+    }
 }
 
 bool PrinterServer::Start() {
@@ -656,6 +1272,10 @@ bool PrinterServer::Start() {
 
     listeners_ = std::move(newListeners);
     stopRequested_ = false;
+    {
+        std::lock_guard<std::mutex> lock(mobileJobsMutex_);
+        mobileJobs_.clear();
+    }
     running_ = true;
 
     for (std::unique_ptr<ListenerContext>& listener : listeners_) {
@@ -679,6 +1299,9 @@ bool PrinterServer::Start() {
             Log(FormatString(UiText(L"Web setup page: %s",
                                     L"網頁設定頁面: %s").c_str(),
                              GetWebUrl().c_str()));
+            if (GetConfigCopy().mobilePrintEnabled) {
+                mdnsThread_ = std::thread(&PrinterServer::MdnsLoop, this);
+            }
         } else {
             Log(FormatString(UiText(L"Web server could not bind to port %d.",
                                     L"網頁伺服器無法綁定到連接埠 %d。").c_str(),
@@ -705,6 +1328,13 @@ void PrinterServer::Stop() {
     if (httpThread_.joinable()) {
         httpThread_.join();
     }
+    if (mdnsSocket_ != INVALID_SOCKET) {
+        ::closesocket(mdnsSocket_);
+        mdnsSocket_ = INVALID_SOCKET;
+    }
+    if (mdnsThread_.joinable()) {
+        mdnsThread_.join();
+    }
 
     for (std::unique_ptr<ListenerContext>& listener : listeners_) {
         if (listener->socketHandle != INVALID_SOCKET) {
@@ -718,6 +1348,18 @@ void PrinterServer::Stop() {
         }
     }
     listeners_.clear();
+
+    // 手機或列印用戶端可能保持連線；先中斷它們，避免 detached worker 在物件解構後繼續存取 this。
+    {
+        std::lock_guard<std::mutex> lock(clientsMutex_);
+        for (SOCKET socketHandle : clientSockets_) {
+            ::shutdown(socketHandle, SD_BOTH);
+        }
+    }
+    {
+        std::unique_lock<std::mutex> lock(clientsMutex_);
+        clientsStopped_.wait(lock, [this]() { return clientSockets_.empty(); });
+    }
 
     if (driverThread_.joinable()) {
         driverThread_.join();
@@ -741,7 +1383,85 @@ std::wstring PrinterServer::GetWebUrl() const {
     return L"http://" + ip + L":" + std::to_wstring(port);
 }
 
-bool PrinterServer::PrintRaw(const std::vector<unsigned char>& data, const std::wstring& printerName) const {
+std::wstring PrinterServer::ResolveIncomingDatatype(const std::vector<unsigned char>& data, const std::wstring& printerName) const {
+    const std::string payloadDescription = DetectRawDataDescription(data);
+    const bool looksLikeEmf = payloadDescription == "EMF";
+    const bool looksLikeQpdl =
+        payloadDescription.find("QPDL") != std::string::npos ||
+        payloadDescription.find("SPL") != std::string::npos;
+
+    const PrinterDetails details = QueryPrinterDetails(printerName);
+    const std::wstring defaultDatatype = Trim(details.defaultDatatype);
+    const std::vector<std::wstring> supportedDatatypes = EnumeratePrinterDatatypes(printerName);
+
+    if (looksLikeEmf) {
+        const std::wstring preferredEmf = FindMatchingDatatype(supportedDatatypes, {defaultDatatype, L"NT EMF 1.008"});
+        if (!preferredEmf.empty()) {
+            return preferredEmf;
+        }
+        if (!defaultDatatype.empty()) {
+            return defaultDatatype;
+        }
+        return L"NT EMF 1.008";
+    }
+
+    if (!defaultDatatype.empty() && !IsEmfDatatype(defaultDatatype)) {
+        const std::wstring preferredDefault = FindMatchingDatatype(supportedDatatypes, {defaultDatatype});
+        if (!preferredDefault.empty()) {
+            return preferredDefault;
+        }
+        if (supportedDatatypes.empty()) {
+            return defaultDatatype;
+        }
+    }
+
+    if (looksLikeQpdl) {
+        const std::wstring qpdlDatatype = FindMatchingDatatype(
+            supportedDatatypes,
+            {L"QPDL", L"SPL", L"SPL1", L"SPL2", L"SPLC", L"SPLC1", L"SPLC2", L"SPLC6_ICEBERG"});
+        if (!qpdlDatatype.empty()) {
+            return qpdlDatatype;
+        }
+    }
+
+    const std::wstring rawDatatype = FindMatchingDatatype(
+        supportedDatatypes,
+        {L"RAW", L"RAW [FF appended]", L"RAW [FF APPENDED]"});
+    if (!rawDatatype.empty()) {
+        return rawDatatype;
+    }
+
+    const std::wstring fallbackDatatype = FindFirstNonEmfDatatype(supportedDatatypes);
+    if (!fallbackDatatype.empty()) {
+        return fallbackDatatype;
+    }
+
+    if (!defaultDatatype.empty()) {
+        return defaultDatatype;
+    }
+
+    return L"RAW";
+}
+
+bool PrinterServer::PrinterSupportsDatatype(const std::wstring& printerName, const std::wstring& datatype) const {
+    const std::wstring targetDatatype = ToLowerCopy(Trim(datatype));
+    if (targetDatatype.empty()) {
+        return false;
+    }
+
+    const std::vector<std::wstring> supportedDatatypes = EnumeratePrinterDatatypes(printerName);
+    for (const std::wstring& supportedDatatype : supportedDatatypes) {
+        if (ToLowerCopy(Trim(supportedDatatype)) == targetDatatype) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool PrinterServer::PrintRaw(const std::vector<unsigned char>& data,
+                             const std::wstring& printerName,
+                             const std::wstring& clientIp) const {
     HANDLE printerHandle = nullptr;
     if (!::OpenPrinterW(const_cast<LPWSTR>(printerName.c_str()), &printerHandle, nullptr)) {
         Log(FormatString(UiText(L"OpenPrinter failed for %s: %s",
@@ -750,9 +1470,22 @@ bool PrinterServer::PrintRaw(const std::vector<unsigned char>& data, const std::
         return false;
     }
 
+    const PrinterDetails details = QueryPrinterDetails(printerName);
+    const std::string payloadDescription = DetectRawDataDescription(data);
+    const std::wstring datatype = ResolveIncomingDatatype(data, printerName);
+    Log(FormatString(UiText(L"Selected datatype for %s: %s (payload=%S, processor=%s, default=%s)",
+                            L"%s 選擇的資料型別：%s（內容=%S，處理器=%s，預設=%s）").c_str(),
+                     printerName.c_str(),
+                     datatype.c_str(),
+                     payloadDescription.c_str(),
+                     details.printProcessorName.c_str(),
+                     details.defaultDatatype.c_str()));
+
     DOC_INFO_1W docInfo{};
-    docInfo.pDocName = const_cast<LPWSTR>(L"PrtEasyServer RAW Job");
-    docInfo.pDatatype = const_cast<LPWSTR>(L"RAW");
+    const std::wstring docName = BuildPrintJobName(clientIp,
+        datatype == L"NT EMF 1.008" ? L"PrtEasyServer EMF Job" : L"PrtEasyServer RAW Job");
+    docInfo.pDocName = const_cast<LPWSTR>(docName.c_str());
+    docInfo.pDatatype = const_cast<LPWSTR>(datatype.c_str());
 
     DWORD jobId = ::StartDocPrinterW(printerHandle, 1, reinterpret_cast<LPBYTE>(&docInfo));
     if (jobId == 0) {
@@ -772,11 +1505,17 @@ bool PrinterServer::PrintRaw(const std::vector<unsigned char>& data, const std::
         return false;
     }
 
-    DWORD written = 0;
-    const BOOL ok = ::WritePrinter(printerHandle,
-                                   const_cast<unsigned char*>(data.data()),
-                                   static_cast<DWORD>(data.size()),
-                                   &written);
+    std::size_t totalWritten = 0;
+    BOOL ok = TRUE;
+    while (totalWritten < data.size()) {
+        const DWORD requested = static_cast<DWORD>(std::min<std::size_t>(data.size() - totalWritten, MAXDWORD));
+        DWORD written = 0;
+        ok = ::WritePrinter(printerHandle,
+                            const_cast<unsigned char*>(data.data() + totalWritten),
+                            requested, &written);
+        if (!ok || written == 0) { ok = FALSE; break; }
+        totalWritten += written;
+    }
 
     ::EndPagePrinter(printerHandle);
     ::EndDocPrinter(printerHandle);
@@ -789,10 +1528,117 @@ bool PrinterServer::PrintRaw(const std::vector<unsigned char>& data, const std::
         return false;
     }
 
-    Log(FormatString(UiText(L"Sent %lu bytes to printer: %s",
-                            L"\u5df2\u50b3\u9001 %lu \u4f4d\u5143\u7d44\u5230\u5370\u8868\u6a5f\uff1a%s").c_str(),
-                     written, printerName.c_str()));
+    Log(FormatString(UiText(L"Sent %lu bytes to printer: %s (%s)",
+                            L"\u5df2\u50b3\u9001 %lu \u4f4d\u5143\u7d44\u5230\u5370\u8868\u6a5f\uff1a%s (%s)").c_str(),
+                     static_cast<unsigned long>(totalWritten), printerName.c_str(), datatype.c_str()));
     return true;
+}
+
+bool PrinterServer::PrintMobileDocument(const std::vector<unsigned char>& data,
+                                        const std::string& documentFormat,
+                                        const std::wstring& printerName,
+                                        const std::wstring& clientIp,
+                                        std::wstring* errorText) const {
+    const bool isPdf = documentFormat == "application/pdf";
+    const bool isJpeg = documentFormat == "image/jpeg";
+    const bool isPng = documentFormat == "image/png";
+    const bool isUrf = documentFormat == "image/urf";
+    if (!isPdf && !isJpeg && !isPng && !isUrf) {
+        if (errorText) *errorText = L"Unsupported mobile document format.";
+        return false;
+    }
+
+    if (isUrf) {
+        // iPadOS 預設傳送 Apple Raster；直接解碼到 Windows 印表機，避免只公告卻無法列印。
+        return PrintUrfDocument(data, printerName, clientIp, errorText);
+    }
+
+    wchar_t tempFolder[MAX_PATH] = {};
+    wchar_t tempName[MAX_PATH] = {};
+    if (::GetTempPathW(_countof(tempFolder), tempFolder) == 0 ||
+        ::GetTempFileNameW(tempFolder, L"PES", 0, tempName) == 0) {
+        if (errorText) *errorText = L"Unable to create a temporary print file.";
+        return false;
+    }
+    const std::wstring extension = isPdf ? L".pdf" : (isJpeg ? L".jpg" : L".png");
+    std::wstring documentPath = std::wstring(tempName) + extension;
+    if (isPdf) {
+        // The external PDF viewer controls its spool title. If it uses the
+        // temporary filename, the IP prefix remains visible in the queue.
+        const std::wstring path(tempName);
+        const std::size_t separator = path.find_last_of(L"\\/");
+        if (separator != std::wstring::npos) {
+            const std::wstring ipPath = path.substr(0, separator + 1) +
+                clientIp + L" - " + path.substr(separator + 1) + extension;
+            if (ipPath.size() < MAX_PATH) {
+                documentPath = ipPath;
+            }
+        }
+    }
+    ::DeleteFileW(tempName);
+    if (!WriteUtf8File(documentPath,
+                       std::string(reinterpret_cast<const char*>(data.data()), data.size()), false)) {
+        if (errorText) *errorText = L"Unable to save the temporary print file.";
+        return false;
+    }
+
+    bool printed = false;
+    if (isPdf) {
+        // Windows 本身沒有通用 PDF rasterizer；使用系統註冊的 PDF 閱讀器執行 printto。
+        const std::wstring parameters = L"\"" + printerName + L"\"";
+        SHELLEXECUTEINFOW execute{};
+        execute.cbSize = sizeof(execute);
+        execute.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
+        execute.lpVerb = L"printto";
+        execute.lpFile = documentPath.c_str();
+        execute.lpParameters = parameters.c_str();
+        execute.nShow = SW_HIDE;
+        if (::ShellExecuteExW(&execute)) {
+            printed = true;
+            if (execute.hProcess != nullptr) {
+                ::WaitForSingleObject(execute.hProcess, 120000);
+                ::CloseHandle(execute.hProcess);
+            }
+        } else if (errorText) {
+            *errorText = L"The installed PDF application does not support printto: " + FormatLastErrorMessage();
+        }
+    } else {
+        Gdiplus::Image image(documentPath.c_str());
+        HDC printerDc = ::CreateDCW(L"WINSPOOL", printerName.c_str(), nullptr, nullptr);
+        if (image.GetLastStatus() == Gdiplus::Ok && printerDc != nullptr) {
+            DOCINFOW docInfo{};
+            docInfo.cbSize = sizeof(docInfo);
+            const std::wstring docName = BuildPrintJobName(clientIp, L"PrtEasyServer Mobile Job");
+            docInfo.lpszDocName = docName.c_str();
+            const int documentId = ::StartDocW(printerDc, &docInfo);
+            if (documentId > 0) {
+                const int pageId = ::StartPage(printerDc);
+                if (pageId > 0) {
+                    const int pageWidth = ::GetDeviceCaps(printerDc, HORZRES);
+                    const int pageHeight = ::GetDeviceCaps(printerDc, VERTRES);
+                    const UINT imageWidth = image.GetWidth();
+                    const UINT imageHeight = image.GetHeight();
+                    if (imageWidth > 0 && imageHeight > 0) {
+                        const double scale = std::min(static_cast<double>(pageWidth) / imageWidth,
+                                                      static_cast<double>(pageHeight) / imageHeight);
+                        const int width = static_cast<int>(imageWidth * scale);
+                        const int height = static_cast<int>(imageHeight * scale);
+                        const int left = (pageWidth - width) / 2;
+                        const int top = (pageHeight - height) / 2;
+                        Gdiplus::Graphics graphics(printerDc);
+                        printed = graphics.DrawImage(&image, left, top, width, height) == Gdiplus::Ok;
+                    }
+                    ::EndPage(printerDc);
+                }
+                ::EndDoc(printerDc);
+            }
+            ::DeleteDC(printerDc);
+        }
+        if (!printed && errorText) *errorText = L"Windows could not render the image to the selected printer.";
+    }
+
+    ::DeleteFileW(documentPath.c_str());
+    return printed;
 }
 
 void PrinterServer::RawAcceptLoop(ListenerContext* listener) {
@@ -807,14 +1653,22 @@ void PrinterServer::RawAcceptLoop(ListenerContext* listener) {
             continue;
         }
 
-        std::thread(&PrinterServer::HandleRawClient, this, clientSocket, clientAddr, listener->printer).detach();
+        DWORD timeout = kClientTimeoutMs;
+        ::setsockopt(clientSocket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+        ::setsockopt(clientSocket, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+        if (!RegisterClientSocket(clientSocket)) {
+            ::closesocket(clientSocket);
+            continue;
+        }
+        std::thread([this, clientSocket, clientAddr, printer = listener->printer]() {
+            HandleRawClient(clientSocket, clientAddr, printer);
+            ReleaseClientSocket(clientSocket);
+        }).detach();
     }
 }
 
 void PrinterServer::HandleRawClient(SOCKET clientSocket, sockaddr_in clientAddress, PrinterConfigEntry printer) {
-    char addressBuffer[64] = {};
-    ::InetNtopA(AF_INET, &clientAddress.sin_addr, addressBuffer, sizeof(addressBuffer));
-    const std::wstring clientLabel = Utf8ToWide(addressBuffer);
+    const std::wstring clientLabel = ClientIpLabel(clientAddress);
     Log(FormatString(UiText(L"Client connected: %s -> %s:%d",
                             L"\u7528\u6236\u7aef\u5df2\u9023\u7dda\uff1a%s -> %s:%d").c_str(),
                      clientLabel.c_str(),
@@ -829,10 +1683,13 @@ void PrinterServer::HandleRawClient(SOCKET clientSocket, sockaddr_in clientAddre
         if (received <= 0) {
             break;
         }
+        if (data.size() + static_cast<std::size_t>(received) > kMaxRawJobBytes) {
+            Log(UiText(L"RAW print job rejected because it exceeded 256 MB.",
+                       L"RAW 列印工作超過 256 MB，已拒絕接收。"));
+            return;
+        }
         data.insert(data.end(), buffer, buffer + received);
     }
-
-    ::closesocket(clientSocket);
 
     if (data.empty()) {
         Log(FormatString(UiText(L"Connection closed with no data from %s.",
@@ -847,7 +1704,7 @@ void PrinterServer::HandleRawClient(SOCKET clientSocket, sockaddr_in clientAddre
                      DetectRawDataDescription(data).c_str(),
                      printer.printerName.c_str()));
 
-    PrintRaw(data, printer.printerName);
+    PrintRaw(data, printer.printerName, clientLabel);
 }
 
 void PrinterServer::SendHttpResponse(SOCKET clientSocket,
@@ -863,6 +1720,7 @@ void PrinterServer::SendHttpResponse(SOCKET clientSocket,
     headers << BuildHttpHeaderLine("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
     headers << BuildHttpHeaderLine("Pragma", "no-cache");
     headers << BuildHttpHeaderLine("Expires", "0");
+    headers << BuildHttpHeaderLine("Connection", "close");
     for (const auto& header : extraHeaders) {
         headers << BuildHttpHeaderLine(header.first, header.second);
     }
@@ -900,14 +1758,126 @@ void PrinterServer::HttpAcceptLoop() {
             }
             continue;
         }
-        std::thread(&PrinterServer::HandleHttpClient, this, clientSocket).detach();
+        DWORD timeout = kClientTimeoutMs;
+        ::setsockopt(clientSocket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+        ::setsockopt(clientSocket, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+        if (!RegisterClientSocket(clientSocket)) {
+            ::closesocket(clientSocket);
+            continue;
+        }
+        std::thread([this, clientSocket, clientAddr]() {
+            HandleHttpClient(clientSocket, clientAddr);
+            ReleaseClientSocket(clientSocket);
+        }).detach();
     }
 }
 
-void PrinterServer::HandleHttpClient(SOCKET clientSocket) {
-    const std::string request = ReadHttpRequest(clientSocket);
+void PrinterServer::MdnsLoop() {
+    SOCKET socketHandle = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (socketHandle == INVALID_SOCKET) {
+        Log(UiText(L"AirPrint discovery could not create the mDNS socket.",
+                   L"AirPrint 探索無法建立 mDNS socket。"));
+        return;
+    }
+    mdnsSocket_ = socketHandle;
+    BOOL reuse = TRUE;
+    ::setsockopt(socketHandle, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+    DWORD receiveTimeout = 1000;
+    ::setsockopt(socketHandle, SOL_SOCKET, SO_RCVTIMEO,
+                 reinterpret_cast<const char*>(&receiveTimeout), sizeof(receiveTimeout));
+
+    sockaddr_in bindAddress{};
+    bindAddress.sin_family = AF_INET;
+    bindAddress.sin_addr.s_addr = htonl(INADDR_ANY);
+    bindAddress.sin_port = htons(5353);
+    if (::bind(socketHandle, reinterpret_cast<sockaddr*>(&bindAddress), sizeof(bindAddress)) != 0) {
+        Log(UiText(L"AirPrint discovery could not bind UDP port 5353.",
+                   L"AirPrint 探索無法綁定 UDP 5353 連接埠。"));
+        ::closesocket(socketHandle);
+        mdnsSocket_ = INVALID_SOCKET;
+        return;
+    }
+
+    std::vector<IN_ADDR> localAddresses = EnumerateLocalIPv4Addresses();
+    if (localAddresses.empty()) {
+        IN_ADDR fallback{};
+        if (::InetPtonW(AF_INET, GetLocalIPv4Address().c_str(), &fallback) == 1) localAddresses.push_back(fallback);
+    }
+    for (const IN_ADDR& address : localAddresses) {
+        // mDNS 是連結區域協定，必須逐張網卡加入群組，不能只依 Windows 的預設路由。
+        ip_mreq membership{};
+        ::InetPtonA(AF_INET, "224.0.0.251", &membership.imr_multiaddr);
+        membership.imr_interface = address;
+        ::setsockopt(socketHandle, IPPROTO_IP, IP_ADD_MEMBERSHIP,
+                     reinterpret_cast<const char*>(&membership), sizeof(membership));
+    }
+
+    sockaddr_in multicast{};
+    multicast.sin_family = AF_INET;
+    multicast.sin_port = htons(5353);
+    ::InetPtonA(AF_INET, "224.0.0.251", &multicast.sin_addr);
+
+    const std::vector<WebPrinterEntry> initialEntries = BuildWebEntries();
+    for (const IN_ADDR& address : localAddresses) {
+        ::setsockopt(socketHandle, IPPROTO_IP, IP_MULTICAST_IF,
+                     reinterpret_cast<const char*>(&address), sizeof(address));
+        wchar_t addressText[64] = {};
+        if (!::InetNtopW(AF_INET, &address, addressText, _countof(addressText))) continue;
+        for (WebPrinterEntry entry : initialEntries) {
+            entry.hostIp = addressText;
+            const std::string initial = MakeMdnsResponse(entry, GetWebPort(), "_ipp._tcp.local");
+            ::sendto(socketHandle, initial.data(), static_cast<int>(initial.size()), 0,
+                     reinterpret_cast<sockaddr*>(&multicast), sizeof(multicast));
+            const std::string universal = MakeMdnsResponse(entry, GetWebPort(), "_universal._sub._ipp._tcp.local");
+            ::sendto(socketHandle, universal.data(), static_cast<int>(universal.size()), 0,
+                     reinterpret_cast<sockaddr*>(&multicast), sizeof(multicast));
+        }
+    }
+    Log(UiText(L"AirPrint and Android IPP discovery is active.",
+               L"AirPrint 與 Android IPP 自動探索已啟用。"));
+
+    char buffer[2048] = {};
+    while (!stopRequested_) {
+        sockaddr_in sender{};
+        int senderLength = sizeof(sender);
+        const int received = ::recvfrom(socketHandle, buffer, sizeof(buffer), 0,
+                                        reinterpret_cast<sockaddr*>(&sender), &senderLength);
+        if (received <= 0) {
+            if (!stopRequested_) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            continue;
+        }
+        const std::string query(buffer, buffer + received);
+        if (query.find("_ipp") == std::string::npos && query.find("_print") == std::string::npos) {
+            continue;
+        }
+        std::vector<WebPrinterEntry> entries = BuildWebEntries();
+        const std::wstring replyIp = FindLocalIPv4ForPeer(sender);
+        const std::string service = RequestedMdnsService(query);
+        IN_ADDR replyAddress{};
+        const bool hasReplyAddress = ::InetPtonW(AF_INET, replyIp.c_str(), &replyAddress) == 1;
+        if (hasReplyAddress) {
+            ::setsockopt(socketHandle, IPPROTO_IP, IP_MULTICAST_IF,
+                         reinterpret_cast<const char*>(&replyAddress), sizeof(replyAddress));
+        }
+        for (WebPrinterEntry& entry : entries) {
+            // 回覆與手機同網段的位址，避免公告到 WSL、VMware 或 VPN 的虛擬網卡。
+            entry.hostIp = replyIp;
+            const std::string response = MakeMdnsResponse(entry, GetWebPort(), service);
+            ::sendto(socketHandle, response.data(), static_cast<int>(response.size()), 0,
+                     reinterpret_cast<sockaddr*>(&multicast), sizeof(multicast));
+        }
+    }
+}
+
+void PrinterServer::HandleHttpClient(SOCKET clientSocket, sockaddr_in clientAddress) {
+    std::size_t headerEnd = 0;
+    bool tooLarge = false;
+    const std::string request = ReadHttpRequest(clientSocket, &headerEnd, &tooLarge);
+    if (tooLarge) {
+        SendHttpResponse(clientSocket, 413, "Payload Too Large", "text/plain; charset=utf-8", "Print job is too large");
+        return;
+    }
     if (request.empty()) {
-        ::closesocket(clientSocket);
         return;
     }
 
@@ -917,9 +1887,17 @@ void PrinterServer::HandleHttpClient(SOCKET clientSocket) {
     std::string version;
     stream >> method >> path >> version;
 
+    if (method == "POST" && path.rfind("/ipp/", 0) == 0) {
+        if (!GetConfigCopy().mobilePrintEnabled) {
+            SendHttpResponse(clientSocket, 404, "Not Found", "text/plain", "Mobile printing is disabled");
+            return;
+        }
+        HandleIppRequest(clientSocket, path, request, headerEnd, ClientIpLabel(clientAddress));
+        return;
+    }
+
     if (method != "GET") {
         SendHttpResponse(clientSocket, 405, "Method Not Allowed", "text/plain; charset=utf-8", "Only GET is supported");
-        ::closesocket(clientSocket);
         return;
     }
 
@@ -928,7 +1906,6 @@ void PrinterServer::HandleHttpClient(SOCKET clientSocket) {
     if (path == "/" || path == "/index.html") {
         const std::string body = RenderWebPage();
         SendHttpResponse(clientSocket, 200, "OK", "text/html; charset=utf-8", body);
-        ::closesocket(clientSocket);
         return;
     }
 
@@ -944,7 +1921,6 @@ void PrinterServer::HandleHttpClient(SOCKET clientSocket) {
                 headers.push_back({"Content-Disposition", "attachment; filename=\"" + MakeAsciiDownloadName(batchName) +
                                                       "\"; filename*=UTF-8''" + UrlEncode(WideToUtf8(batchName))});
                 SendHttpResponse(clientSocket, 200, "OK", "application/octet-stream", body, headers);
-                ::closesocket(clientSocket);
                 return;
             }
         }
@@ -963,14 +1939,243 @@ void PrinterServer::HandleHttpClient(SOCKET clientSocket) {
                 } else {
                     SendHttpResponse(clientSocket, 404, "Not Found", "text/plain; charset=utf-8", WideToUtf8(errorText.empty() ? L"Driver package unavailable." : errorText));
                 }
-                ::closesocket(clientSocket);
                 return;
             }
         }
     }
 
     SendHttpResponse(clientSocket, 404, "Not Found", "text/plain; charset=utf-8", "Not found");
-    ::closesocket(clientSocket);
+}
+
+void PrinterServer::HandleIppRequest(SOCKET clientSocket,
+                                     const std::string& path,
+                                     const std::string& request,
+                                     std::size_t headerEnd,
+                                     const std::wstring& clientIp) {
+    // Job status requests may target the job URI advertised in the Print-Job response.
+    const std::string pathToken = path.substr(5);
+    const std::size_t pathSlash = pathToken.find('/');
+    const std::string token = pathToken.substr(0, pathSlash);
+    if (token.empty() || token.find_first_not_of("0123456789") != std::string::npos) {
+        SendHttpResponse(clientSocket, 404, "Not Found", "text/plain; charset=utf-8", "Unknown printer");
+        return;
+    }
+    const int printerIndex = std::atoi(token.c_str());
+    const std::vector<WebPrinterEntry> entries = BuildWebEntries();
+    const WebPrinterEntry* selected = nullptr;
+    for (const WebPrinterEntry& entry : entries) {
+        if (entry.index == printerIndex) {
+            selected = &entry;
+            break;
+        }
+    }
+    if (selected == nullptr || request.size() < headerEnd + 8) {
+        SendHttpResponse(clientSocket, 404, "Not Found", "text/plain; charset=utf-8", "Unknown printer");
+        return;
+    }
+
+    const std::string body = request.substr(headerEnd);
+    const unsigned char major = static_cast<unsigned char>(body[0]);
+    const unsigned char minor = static_cast<unsigned char>(body[1]);
+    const unsigned short operation = (static_cast<unsigned char>(body[2]) << 8) |
+                                     static_cast<unsigned char>(body[3]);
+    const unsigned long requestId = (static_cast<unsigned char>(body[4]) << 24) |
+                                    (static_cast<unsigned char>(body[5]) << 16) |
+                                    (static_cast<unsigned char>(body[6]) << 8) |
+                                    static_cast<unsigned char>(body[7]);
+
+    unsigned short status = 0x0000;
+    std::wstring printError;
+    unsigned long printedJobId = 0;
+    std::vector<std::pair<unsigned long, MobileJob>> queriedJobs;
+    const auto findRequestedJobId = [&]() -> unsigned long {
+        const std::string rawId = ReadIppStringAttribute(body, "job-id", nullptr);
+        if (rawId.size() == 4) {
+            return (static_cast<unsigned long>(static_cast<unsigned char>(rawId[0])) << 24) |
+                   (static_cast<unsigned long>(static_cast<unsigned char>(rawId[1])) << 16) |
+                   (static_cast<unsigned long>(static_cast<unsigned char>(rawId[2])) << 8) |
+                   static_cast<unsigned long>(static_cast<unsigned char>(rawId[3]));
+        }
+        // Alternatively identify the number from a job URI.
+        const std::string uri = ReadIppStringAttribute(body, "job-uri", nullptr);
+        const std::size_t slash = uri.rfind('/');
+        const std::string suffix = slash == std::string::npos ? "" : uri.substr(slash + 1);
+        if (!suffix.empty() && suffix.find_first_not_of("0123456789") == std::string::npos) {
+            return static_cast<unsigned long>(std::strtoul(suffix.c_str(), nullptr, 10));
+        }
+        return 0;
+    };
+    const std::string requestedFormat = ReadIppStringAttribute(body, "document-format", nullptr);
+    const auto formatSupported = [](const std::string& format) {
+        return format.empty() || format == "application/pdf" || format == "image/jpeg" ||
+               format == "image/png" || format == "image/urf";
+    };
+    Log(FormatString(UiText(L"IPP request 0x%04X received for %s.",
+                            L"收到 IPP 要求 0x%04X，目標：%s。").c_str(),
+                     operation, selected->printerName.c_str()));
+    if (operation == 0x0002) {
+        std::size_t documentOffset = 0;
+        ReadIppStringAttribute(body, "__document_end__", &documentOffset);
+        if (documentOffset == 0 || documentOffset > body.size() ||
+            requestedFormat.empty() || !formatSupported(requestedFormat)) {
+            status = 0x040A;
+        } else {
+            const std::vector<unsigned char> document(body.begin() + documentOffset, body.end());
+            std::lock_guard<std::mutex> renderLock(mobilePrintMutex_);
+            if (document.empty() || !PrintMobileDocument(document, requestedFormat, selected->printerName, clientIp, &printError)) {
+                status = 0x0500;
+            } else {
+                printedJobId = nextMobileJobId_.fetch_add(1);
+                std::lock_guard<std::mutex> lock(mobileJobsMutex_);
+                MobileJob job;
+                job.printerIndex = selected->index;
+                job.printerName = selected->printerName;
+                job.name = ReadIppStringAttribute(body, "job-name", nullptr);
+                if (job.name.empty()) job.name = "PrtEasyServer Mobile Job";
+                mobileJobs_[printedJobId] = job;
+                while (mobileJobs_.size() > 96) mobileJobs_.erase(mobileJobs_.begin());
+            }
+        }
+    } else if (operation == 0x0004) {
+        if (!formatSupported(requestedFormat)) status = 0x040A;
+    } else if (operation == 0x0009) {  // Get-Job-Attributes
+        const unsigned long requestedJobId = findRequestedJobId();
+        std::lock_guard<std::mutex> lock(mobileJobsMutex_);
+        const auto it = mobileJobs_.find(requestedJobId);
+        if (it == mobileJobs_.end() || it->second.printerIndex != selected->index) {
+            status = 0x0406;  // client-error-not-found
+        } else {
+            queriedJobs.push_back(*it);
+        }
+    } else if (operation == 0x000A) {  // Get-Jobs
+        const std::string whichJobs = ReadIppStringAttribute(body, "which-jobs", nullptr);
+        // All our recorded jobs are completed *at the application/spool-submission layer*.
+        if (whichJobs == "completed" || whichJobs == "all") {
+            std::lock_guard<std::mutex> lock(mobileJobsMutex_);
+            for (const auto& job : mobileJobs_) {
+                if (job.second.printerIndex == selected->index) queriedJobs.push_back(job);
+            }
+        }
+    } else if (operation != 0x000B) {
+        // In particular do not claim Cancel-Job succeeded without calling Windows SetJob.
+        status = 0x0501;  // server-error-operation-not-supported
+    }
+
+    std::string response;
+    response.push_back(static_cast<char>(major == 0 ? 1 : major));
+    response.push_back(static_cast<char>(minor));
+    AppendIppU16(response, status);
+    AppendIppU32(response, requestId);
+    response.push_back(0x01);
+    AppendIppAttribute(response, 0x47, "attributes-charset", "utf-8");
+    AppendIppAttribute(response, 0x48, "attributes-natural-language", "en");
+
+    if (status == 0x0000 && operation == 0x000B) {
+        const std::string printerUri = "ipp://" + WideToUtf8(selected->hostIp) + ":" +
+                                       std::to_string(GetWebPort()) + "/ipp/" + std::to_string(selected->index);
+        const std::string printerUuid = "urn:uuid:" + MakePrinterUuid(*selected);
+        const std::string adminUrl = "http://" + WideToUtf8(selected->hostIp) + ":" +
+                                     std::to_string(GetWebPort()) + "/";
+        response.push_back(0x04);
+        AppendIppAttribute(response, 0x45, "printer-uri-supported", printerUri);
+        AppendIppAttribute(response, 0x44, "uri-authentication-supported", "none");
+        AppendIppAttribute(response, 0x44, "uri-security-supported", "none");
+        AppendIppAttribute(response, 0x42, "printer-name", WideToUtf8(selected->printerName));
+        AppendIppAttribute(response, 0x41, "printer-info", WideToUtf8(selected->printerName));
+        AppendIppAttribute(response, 0x42, "printer-make-and-model", WideToUtf8(selected->driverName));
+        AppendIppAttribute(response, 0x41, "printer-location", "PrtEasyServer");
+        AppendIppAttribute(response, 0x45, "printer-more-info", adminUrl);
+        AppendIppAttribute(response, 0x45, "printer-uuid", printerUuid);
+        AppendIppAttribute(response, 0x42, "printer-dns-sd-name", WideToUtf8(selected->printerName));
+        AppendIppIntegerAttribute(response, 0x23, "printer-state", 3);
+        AppendIppAttribute(response, 0x44, "printer-state-reasons", "none");
+        AppendIppBooleanAttribute(response, "printer-is-accepting-jobs", true);
+        AppendIppIntegerAttribute(response, 0x21, "queued-job-count", 0);
+        AppendIppAttribute(response, 0x44, "ipp-versions-supported", "1.1");
+        AppendIppAttribute(response, 0x44, "", "2.0");
+        AppendIppIntegerAttribute(response, 0x23, "operations-supported", 0x0002);
+        AppendIppIntegerAttribute(response, 0x23, "", 0x0004);
+        AppendIppIntegerAttribute(response, 0x23, "", 0x0009);
+        AppendIppIntegerAttribute(response, 0x23, "", 0x000A);
+        AppendIppIntegerAttribute(response, 0x23, "", 0x000B);
+        AppendIppAttribute(response, 0x47, "charset-configured", "utf-8");
+        AppendIppAttribute(response, 0x47, "charset-supported", "utf-8");
+        AppendIppAttribute(response, 0x48, "natural-language-configured", "en");
+        AppendIppAttribute(response, 0x48, "generated-natural-language-supported", "en");
+        // iPad 若優先選 PDF 會依賴外部閱讀器的 printto；URF 可由本程式直接解碼列印。
+        AppendIppAttribute(response, 0x49, "document-format-default", "image/urf");
+        AppendIppAttribute(response, 0x49, "document-format-preferred", "image/urf");
+        AppendIppAttribute(response, 0x49, "document-format-supported", "image/urf");
+        AppendIppAttribute(response, 0x49, "", "image/jpeg");
+        AppendIppAttribute(response, 0x49, "", "image/png");
+        AppendIppAttribute(response, 0x44, "urf-supported", "W8");
+        AppendIppAttribute(response, 0x44, "", "SRGB24");
+        AppendIppAttribute(response, 0x44, "", "CP1");
+        AppendIppAttribute(response, 0x44, "", "RS300");
+        AppendIppAttribute(response, 0x44, "compression-supported", "none");
+        AppendIppAttribute(response, 0x44, "pdl-override-supported", "attempted");
+        AppendIppBooleanAttribute(response, "color-supported", true);
+        AppendIppAttribute(response, 0x44, "print-color-mode-default", "color");
+        AppendIppAttribute(response, 0x44, "print-color-mode-supported", "monochrome");
+        AppendIppAttribute(response, 0x44, "", "color");
+        AppendIppAttribute(response, 0x44, "sides-default", "one-sided");
+        AppendIppAttribute(response, 0x44, "sides-supported", "one-sided");
+        AppendIppAttribute(response, 0x44, "media-default", "iso_a4_210x297mm");
+        AppendIppAttribute(response, 0x44, "media-ready", "iso_a4_210x297mm");
+        AppendIppAttribute(response, 0x44, "media-supported", "iso_a4_210x297mm");
+        AppendIppAttribute(response, 0x44, "", "na_letter_8.5x11in");
+        AppendIppIntegerAttribute(response, 0x21, "copies-default", 1);
+        AppendIppRangeAttribute(response, "copies-supported", 1, 1);
+        AppendIppIntegerAttribute(response, 0x23, "orientation-requested-default", 3);
+        AppendIppIntegerAttribute(response, 0x23, "orientation-requested-supported", 3);
+        AppendIppIntegerAttribute(response, 0x23, "", 4);
+        AppendIppIntegerAttribute(response, 0x23, "", 5);
+        AppendIppIntegerAttribute(response, 0x23, "", 6);
+        AppendIppIntegerAttribute(response, 0x23, "print-quality-default", 4);
+        AppendIppIntegerAttribute(response, 0x23, "print-quality-supported", 4);
+        AppendIppResolutionAttribute(response, "printer-resolution-default", 300);
+        AppendIppResolutionAttribute(response, "printer-resolution-supported", 300);
+        AppendIppIntegerAttribute(response, 0x23, "finishings-default", 3);
+        AppendIppIntegerAttribute(response, 0x23, "finishings-supported", 3);
+        AppendIppAttribute(response, 0x44, "media-source-supported", "auto");
+        AppendIppAttribute(response, 0x44, "media-type-supported", "stationery");
+        AppendIppAttribute(response, 0x44, "output-bin-supported", "face-down");
+        AppendIppAttribute(response, 0x44, "printer-kind", "document");
+        AppendIppAttribute(response, 0x44, "ipp-features-supported", "airprint-1.8");
+        AppendIppBooleanAttribute(response, "multiple-document-jobs-supported", false);
+    } else if (status == 0x0000 && (operation == 0x0002 || operation == 0x0009 || operation == 0x000A)) {
+        const auto emitJob = [&](unsigned long id, const MobileJob& job) {
+            response.push_back(0x02);
+            AppendIppIntegerAttribute(response, 0x21, "job-id", id);
+            AppendIppAttribute(response, 0x45, "job-uri", "ipp://" + WideToUtf8(selected->hostIp) + ":" +
+                               std::to_string(GetWebPort()) + "/ipp/" + std::to_string(selected->index) + "/jobs/" + std::to_string(id));
+            AppendIppAttribute(response, 0x42, "job-name", job.name);
+            AppendIppIntegerAttribute(response, 0x23, "job-state", static_cast<unsigned long>(job.state));
+            AppendIppAttribute(response, 0x44, "job-state-reasons", "job-completed-successfully");
+        };
+        if (operation == 0x0002) {
+            MobileJob job;
+            job.name = ReadIppStringAttribute(body, "job-name", nullptr);
+            if (job.name.empty()) job.name = "PrtEasyServer Mobile Job";
+            emitJob(printedJobId, job);
+        } else {
+            for (const auto& job : queriedJobs) emitJob(job.first, job.second);
+        }
+    } else if (!printError.empty()) {
+        AppendIppAttribute(response, 0x41, "status-message", WideToUtf8(printError));
+    }
+    response.push_back(0x03);
+    SendHttpResponse(clientSocket, 200, "OK", "application/ipp", response);
+
+    if (status == 0x0000 && operation == 0x0002) {
+        Log(FormatString(UiText(L"Mobile print job sent to printer: %s (source IP: %s)",
+                                L"手機列印工作已送到印表機：%s（來源 IP：%s）").c_str(),
+                         selected->printerName.c_str(), clientIp.c_str()));
+    } else if (!printError.empty()) {
+        Log(FormatString(UiText(L"Mobile print job failed for %s (source IP: %s): %s",
+                                L"手機列印工作失敗 %s（來源 IP：%s）：%s").c_str(),
+                         selected->printerName.c_str(), clientIp.c_str(), printError.c_str()));
+    }
 }
 
 bool PrinterServer::QueryDriverManifest(const WebPrinterEntry& entry, DriverManifestInfo* info, std::wstring* errorText) const {
@@ -1110,11 +2315,13 @@ bool PrinterServer::CreateDriverArchiveFromManifest(const DriverManifestInfo& in
         L"$srcNs = $shell.NameSpace($sourcePath)\n"
         L"if (($null -eq $zipNs) -or ($null -eq $srcNs)) { throw 'Shell.Application ZIP namespace unavailable.' }\n"
         L"$expected = (Get-ChildItem -LiteralPath $sourcePath -File | Measure-Object).Count\n"
+        L"function Count-ZipFiles($folder) { $count = 0; foreach ($item in $folder.Items()) { if ($item.IsFolder) { $count += Count-ZipFiles $item.GetFolder } else { $count++ } }; return $count }\n"
         L"$zipNs.CopyHere($srcNs.Items(), 16)\n"
         L"for ($i = 0; $i -lt 80; $i++) {\n"
         L"    Start-Sleep -Milliseconds 500\n"
-        L"    if ($zipNs.Items().Count -ge $expected) { break }\n"
-        L"}\n";
+        L"    if ((Count-ZipFiles $zipNs) -ge $expected) { break }\n"
+        L"}\n"
+        L"if ((Count-ZipFiles $zipNs) -lt $expected) { throw 'ZIP creation timed out before all files were copied.' }\n";
 
     DWORD exitCode = 0;
     std::wstring output;
@@ -1182,13 +2389,13 @@ bool PrinterServer::CreateDriverArchiveFromFolder(const std::wstring& sourceFold
         L"$srcNs = $shell.NameSpace($sourcePath)\n"
         L"if (($null -eq $zipNs) -or ($null -eq $srcNs)) { throw 'Shell.Application ZIP namespace unavailable.' }\n"
         L"$expected = (Get-ChildItem -LiteralPath $sourcePath -Recurse -File | Measure-Object).Count\n"
+        L"function Count-ZipFiles($folder) { $count = 0; foreach ($item in $folder.Items()) { if ($item.IsFolder) { $count += Count-ZipFiles $item.GetFolder } else { $count++ } }; return $count }\n"
         L"$zipNs.CopyHere($srcNs.Items(), 16)\n"
         L"for ($i = 0; $i -lt 160; $i++) {\n"
         L"    Start-Sleep -Milliseconds 500\n"
-        L"    if ((Get-ChildItem -LiteralPath $zipPath -ErrorAction SilentlyContinue | Measure-Object).Count -gt 0) {\n"
-        L"        if ($zipNs.Items().Count -ge (Get-ChildItem -LiteralPath $sourcePath | Measure-Object).Count) { break }\n"
-        L"    }\n"
-        L"}\n";
+        L"    if ((Count-ZipFiles $zipNs) -ge $expected) { break }\n"
+        L"}\n"
+        L"if ((Count-ZipFiles $zipNs) -lt $expected) { throw 'ZIP creation timed out before all files were copied.' }\n";
 
     DWORD exitCode = 0;
     std::wstring output;
@@ -1515,6 +2722,40 @@ function Ensure-PrinterQueue($targetPrinterName, $targetDriverName, $targetPortN
     if ($printerProcess.ExitCode -eq 0) { Start-Sleep -Milliseconds 800 }
     return [bool](Get-InstalledPrinter $targetPrinterName)
 }
+function Optimize-PrinterQueueForRawPort($targetPrinterName) {
+    if (($null -eq $targetPrinterName) -or ([string]$targetPrinterName).Trim() -eq '') { return }
+    $currentProcessor = ''
+    try {
+        if (Test-Command 'Get-Printer') {
+            $printerInfo = Get-Printer -Name $targetPrinterName -ErrorAction SilentlyContinue
+            if ($printerInfo) {
+                $currentProcessor = [string]$printerInfo.PrintProcessor
+            }
+        }
+    } catch {
+    }
+    try {
+        if (Test-Command 'Set-Printer') {
+            if ($currentProcessor.Trim().ToLowerInvariant() -eq 'winprint') {
+                Set-Printer -Name $targetPrinterName -Datatype 'RAW' -ErrorAction Stop | Out-Null
+                return
+            }
+        }
+    } catch {
+    }
+    try {
+        $escaped = Escape-WqlValue $targetPrinterName
+        $wmiPrinter = Get-WmiObject -Class Win32_Printer -Filter ('Name=''' + $escaped + '''') -ErrorAction SilentlyContinue
+        if ($wmiPrinter) {
+            $wmiProcessor = [string]$wmiPrinter.PrintProcessor
+            if ($wmiProcessor.Trim().ToLower() -eq 'winprint') {
+                $wmiPrinter.PrintJobDataType = 'RAW'
+                $null = $wmiPrinter.Put()
+            }
+        }
+    } catch {
+    }
+}
 if (-not (Ensure-PrinterPort $portName $targetHost $portNumber)) {
     throw ($createPortError + $portName)
 }
@@ -1536,6 +2777,9 @@ if ((-not $driverExists) -and (Test-Path -LiteralPath $driverArchivePath)) {
 $queueCreated = $false
 if ($driverExists) {
     $queueCreated = Ensure-PrinterQueue $printerName $driverName $portName
+    if ($queueCreated) {
+        Optimize-PrinterQueueForRawPort $printerName
+    }
 }
 )PS";
     psScriptTemplate += LR"PS(
@@ -1557,7 +2801,10 @@ if ((-not $queueCreated) -and $packageExpanded) {
     }
     try {
         $installedPrinter = Install-PrinterPackage $driverTempRoot $driverInfName $modelNames $printerName $portName
-        if ($installedPrinter) { $queueCreated = $true }
+        if ($installedPrinter) {
+            $queueCreated = $true
+            Optimize-PrinterQueueForRawPort $printerName
+        }
     } catch {
     }
 }

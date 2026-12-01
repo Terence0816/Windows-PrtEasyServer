@@ -12,6 +12,7 @@ struct AppConfig {
     int webPort = 80;
     std::wstring language = L"en";
     bool minimizeToTray = true;
+    bool mobilePrintEnabled = true;
 };
 
 class ConfigStore {

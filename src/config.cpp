@@ -98,6 +98,7 @@ AppConfig ConfigStore::Load() const {
         config.language = LocalizationManager::DetectDefaultLanguage();
     }
     config.minimizeToTray = ParseBoolValue(json, L"minimize_to_tray", true);
+    config.mobilePrintEnabled = ParseBoolValue(json, L"mobile_print_enabled", true);
 
     std::vector<PrinterConfigEntry> printers;
     const std::wregex printerPattern(
@@ -155,7 +156,8 @@ bool ConfigStore::Save(const AppConfig& config) const {
     output << L"  \"port\": " << first.port << L",\n";
     output << L"  \"web_port\": " << config.webPort << L",\n";
     output << L"  \"language\": \"" << JsonEscape(LocalizationManager::NormalizeLanguageCode(config.language)) << L"\",\n";
-    output << L"  \"minimize_to_tray\": " << (config.minimizeToTray ? L"true" : L"false") << L"\n";
+    output << L"  \"minimize_to_tray\": " << (config.minimizeToTray ? L"true" : L"false") << L",\n";
+    output << L"  \"mobile_print_enabled\": " << (config.mobilePrintEnabled ? L"true" : L"false") << L"\n";
     output << L"}\n";
 
     return WriteUtf8File(configPath_, WideToUtf8(output.str()), false);

@@ -35,6 +35,7 @@ private:
         IdRemoveStartupButton,
         IdLogEdit,
         IdMinimizeToTrayCheck,
+        IdMobilePrintEnabledCheck,
         IdLanguageCombo,
         IdApplyLanguageButton,
         IdAboutGithubLink,
@@ -155,6 +156,7 @@ private:
 
     HWND appSettingsFrame_ = nullptr;
     HWND minimizeToTrayCheck_ = nullptr;
+    HWND mobilePrintEnabledCheck_ = nullptr;
     HWND languageFrame_ = nullptr;
     HWND languageLabel_ = nullptr;
     HWND languageCombo_ = nullptr;
