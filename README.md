@@ -8,9 +8,18 @@ English | [繁體中文](#zh-tw)
 
 PrtEasyServer turns a Windows PC into a lightweight RAW 9100 / TCP/IP printer server, so client PCs can install shared printers through a standard IP port without SMB printer sharing, Windows network neighborhood prompts, or account/password dialogs.
 
-> **Version v2.1.2.0** — AirPrint / Android IPP integration, source IP identification in the Windows print queue, and complete EXE version information. Visit [Releases](https://github.com/Terence0816/Windows-PrtEasyServer/releases) for available downloads.
+> **Version v2.1.3.0** — Fixes the mDNS feedback loop reported in Issue #7 while retaining AirPrint / Android IPP, source IP identification and EXE version information. Visit [Releases](https://github.com/Terence0816/Windows-PrtEasyServer/releases) for available downloads.
 
 ## Version History
+
+### v2.1.3.0 — mDNS feedback-loop fix (2026-12-01)
+
+- Fix the multicast DNS feedback loop reported in [Issue #7](https://github.com/Terence0816/Windows-PrtEasyServer/issues/7). Ignore incoming DNS responses (QR=1) before generating any reply, including replies from the local machine or another server.
+- Parse actual DNS questions instead of searching packet payloads for service strings. Validate DNS name compression and support legitimate AirPrint/IPP browse, instance SRV/TXT, QU and legacy unicast queries.
+- Limit all mDNS transmission attempts to 64 packets per rolling second, throttle repeated multicast browse queries for the same interface/service, and add randomized multicast response delays.
+- Improve multi-interface discovery: advertise on successfully joined multicast-capable IPv4 interfaces, and choose the matching on-link subnet for replies. Preserve normal local discovery and valid virtual LANs.
+- Preserve RAW/EMF printing, AirPrint/Android IPP, source-IP print job names and executable version metadata.
+- Include C++17 regression tests for the response-loop fix, malformed packets, legitimate queries and rate limiting.
 
 ### v2.1.2.0 — Source IP identification (2026-12-01)
 
@@ -85,7 +94,7 @@ Cumulative changes since v2.0.0.0 (incorporating the AirPrint modification share
 
 ## Build the full source package
 
-The full v2.1.2.0 source package includes `PrtEasyServer.sln`, `PrtEasyServer.vcxproj`, `build_win64.bat` and version-resource scripts under `tools/`. Install Visual Studio 2022 or Build Tools with Desktop development with C++ and the Windows SDK. Run `build_win64.bat` (output: `build\PrtEasyServer.exe`) or open the solution and build Release | x64. Back up your existing EXE and config.json before upgrading.
+The full v2.1.3.0 source package includes `PrtEasyServer.sln`, `PrtEasyServer.vcxproj`, `build_win64.bat` and version-resource scripts under `tools/`. Install Visual Studio 2022 or Build Tools with Desktop development with C++ and the Windows SDK. Run `build_win64.bat` (output: `build\PrtEasyServer.exe`) or open the solution and build Release | x64. Back up your existing EXE and config.json before upgrading.
 
 ## Notes and limitations
 
@@ -152,9 +161,18 @@ Original project: [PrinterOne](https://github.com/xtieume/PrinterOne) — Copyri
 
 PrtEasyServer 是輕量化的原生 C++ Windows 網路印表機伺服器，可把本機 USB 印表機或已安裝在 Windows 上的印表機轉成 TCP/IP 網路印表機。使用者可透過標準 IP 連接埠安裝印表機，不需要使用 Windows 網芳或 SMB 印表機分享，也不需要碰到帳號密碼提示。新版另整合 Apple AirPrint 與 Android IPP，讓行動裝置也能透過區域網路列印。
 
-> **版本 v2.1.2.0** — 整合 AirPrint／Android IPP、Windows 列印佇列來源 IP 顯示及完整 EXE 版本資訊。可從 [Releases](https://github.com/Terence0816/Windows-PrtEasyServer/releases) 下載已發佈版本。
+> **版本 v2.1.3.0** — 修正 Issue #7 的 mDNS 封包迴圈，保留 AirPrint／Android IPP、Windows 列印佇列來源 IP 顯示及完整 EXE 版本資訊。可從 [Releases](https://github.com/Terence0816/Windows-PrtEasyServer/releases) 下載已發佈版本。
 
 ## 版本更新紀錄
+
+### v2.1.3.0 — 修正 mDNS 封包風暴（2026-12-01）
+
+- 修正 [Issue #7](https://github.com/Terence0816/Windows-PrtEasyServer/issues/7) 回報的 mDNS 無限回覆迴圈。忽略 QR=1 的 DNS 回覆封包，避免本機與不同主機之間互相觸發回覆。
+- 改為解析 DNS 標頭及實際查詢名稱，驗證壓縮名稱，支援正常的 AirPrint／IPP 探索、SRV/TXT、QU 與傳統單播查詢。
+- mDNS 公告與回覆共用每秒最多 64 次傳送嘗試的滑動視窗上限，限制相同網卡與服務的重複多播探索，並加入隨機回覆延遲。
+- 改善多網卡探索與回覆介面選擇，僅在成功加入多播群組的有效 IPv4 介面公告，保留正常本機探索及有效的虛擬區域網路。
+- 保留 RAW／EMF、AirPrint／Android IPP、列印來源 IP、EXE 版本資訊等既有功能。
+- 新增 C++17 回歸測試，涵蓋回覆迴圈、異常封包、正常查詢及速率限制。
 
 ### v2.1.2.0 — 列印來源 IP 辨識（2026-12-01）
 
@@ -229,7 +247,7 @@ PrtEasyServer 是輕量化的原生 C++ Windows 網路印表機伺服器，可�
 
 ## 完整原始碼編譯方式
 
-v2.1.2.0 完整原始碼包包含 `PrtEasyServer.sln`、`PrtEasyServer.vcxproj`、`build_win64.bat` 及 `tools/` 下的版本資源工具。安裝 Visual Studio 2022 或 Build Tools 的「使用 C++ 的桌面開發」及 Windows SDK。執行 `build_win64.bat`（輸出 `build\PrtEasyServer.exe`），或開啟方案，選擇 Release | x64 建置。更新前請先備份原有 EXE 與 config.json。
+v2.1.3.0 完整原始碼包包含 `PrtEasyServer.sln`、`PrtEasyServer.vcxproj`、`build_win64.bat` 及 `tools/` 下的版本資源工具。安裝 Visual Studio 2022 或 Build Tools 的「使用 C++ 的桌面開發」及 Windows SDK。執行 `build_win64.bat`（輸出 `build\PrtEasyServer.exe`），或開啟方案，選擇 Release | x64 建置。更新前請先備份原有 EXE 與 config.json。
 
 ## 使用注意事項與目前限制
 
