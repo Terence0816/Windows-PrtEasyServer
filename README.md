@@ -1,14 +1,39 @@
 # PrtEasyServer
 
-Native C++ Windows RAW 9100 Network Print Server and TCP/IP Printer Server for local USB printers and Windows-installed printers.
+Native C++ Windows network print server for local USB and Windows-installed printers, with RAW 9100 TCP/IP printing, Apple AirPrint and Android IPP support.
 
-[![Downloads](https://img.shields.io/github/downloads/Terence0816/Windows-PrtEasyServer/total?label=Downloads&color=1f6feb)](https://github.com/Terence0816/Windows-PrtEasyServer/releases) | [Releases](https://github.com/Terence0816/Windows-PrtEasyServer/releases) | [Latest Official Build `v2.0.0.0`](https://github.com/Terence0816/Windows-PrtEasyServer/releases/download/v2.0.0.0/PrtEasyServer.exe) | [MIT License](./LICENSE)
+[![Downloads](https://img.shields.io/github/downloads/Terence0816/Windows-PrtEasyServer/total?label=Downloads&color=1f6feb)](https://github.com/Terence0816/Windows-PrtEasyServer/releases) | [Releases](https://github.com/Terence0816/Windows-PrtEasyServer/releases) | [Latest Release](https://github.com/Terence0816/Windows-PrtEasyServer/releases/latest) | [MIT License](./LICENSE)
 
 English | [繁體中文](#zh-tw)
 
-PrtEasyServer is now a native C++ rewrite of the original Python-packaged application. It turns a Windows PC into a lightweight RAW 9100 / TCP-IP printer server, so client PCs can install shared printers through a standard IP port without SMB printer sharing, Windows network neighborhood prompts, or account/password dialogs.
+PrtEasyServer turns a Windows PC into a lightweight RAW 9100 / TCP/IP printer server, so client PCs can install shared printers through a standard IP port without SMB printer sharing, Windows network neighborhood prompts, or account/password dialogs.
+
+> **Version v2.1.2.0** — AirPrint / Android IPP integration, source IP identification in the Windows print queue, and complete EXE version information. Visit [Releases](https://github.com/Terence0816/Windows-PrtEasyServer/releases) for available downloads.
 
 ## Version History
+
+### v2.1.2.0 — Source IP identification (2026-12-01)
+
+- Show the connecting client's IPv4 address at the beginning of the Windows print queue document title, for example `192.168.1.55 - PrtEasyServer RAW Job`.
+- Apply the prefix to RAW/EMF, Apple Raster (URF), and mobile JPEG/PNG jobs. Each job uses its own TCP peer address, including when several clients print at once.
+- Include the source IP in mobile print submission logs. PDF printing through an external viewer uses an IP-prefixed temporary filename where possible; the final Windows job title depends on that viewer.
+- Preserve existing printer settings and TCP ports. Existing Windows clients do not need to reinstall printers to obtain the new queue titles.
+- Restore Windows EXE metadata: file description, file/product version, copyright, product name and original filename. The build automatically generates and verifies these properties.
+
+### v2.1.1.0 — AirPrint / Android IPP integration
+
+Cumulative changes since v2.0.0.0 (incorporating the AirPrint modification shared by **v60i on APK.TW**):
+
+- Add Apple AirPrint / Android IPP printing with mDNS/Bonjour discovery on the same LAN.
+- Add URF, JPEG and PNG rendering through Windows GDI/GDI+, plus PDF submission via the installed PDF viewer's `printto` action.
+- Support IPP Print-Job, Validate-Job, Get-Printer-Attributes, Get-Job-Attributes and Get-Jobs; assign separate job IDs and retain up to 96 submitted jobs in memory.
+- Add an application setting to enable or disable mobile printing (enabled by default; restart the server after changing it).
+- Detect incoming EMF and Samsung QPDL/SPL as well as RAW data, and select a compatible printer datatype based on the installed print processor.
+- Optimize newly installed TCP/IP print queues for the RAW datatype when the printer uses WinPrint; retain a WMI fallback for older systems.
+- Improve driver ZIP export by recursively counting archived files and detecting incomplete ZIP creation.
+- Handle HTTP Content-Length, chunked requests and 100-continue; limit RAW jobs to 256 MiB, HTTP/IPP request bodies to 64 MiB, and simultaneous client connections to 32. Add 120-second socket timeouts and serialize mobile rendering.
+- Track client connections and wait for active workers to exit when stopping the server; fix log-message allocation cleanup when posting to the window fails.
+- Restrict newly created firewall allow rules to the private network profile and add an mDNS rule (UDP 5353) when mobile printing is enabled.
 
 ### v2.0.0.0
 
@@ -49,6 +74,8 @@ PrtEasyServer is now a native C++ rewrite of the original Python-packaged applic
 - Windows 7 / 10 / 11 support
 - No Python Runtime dependency in the main application
 - Custom language file support through external `.txt` files
+- Apple AirPrint / Android IPP over the local network
+- Client source IP displayed in Windows print queue document names
 
 ## Repository Layout
 
@@ -56,7 +83,19 @@ PrtEasyServer is now a native C++ rewrite of the original Python-packaged applic
 - `assets/printer.ico`: application icon used by the native resources
 - `assets/screenshots/`: README screenshots
 
-The repository now focuses on the native C++ source tree. Local/private helper build scripts are intentionally not included here so the root stays cleaner.
+## Build the full source package
+
+The full v2.1.2.0 source package includes `PrtEasyServer.sln`, `PrtEasyServer.vcxproj`, `build_win64.bat` and version-resource scripts under `tools/`. Install Visual Studio 2022 or Build Tools with Desktop development with C++ and the Windows SDK. Run `build_win64.bat` (output: `build\PrtEasyServer.exe`) or open the solution and build Release | x64. Back up your existing EXE and config.json before upgrading.
+
+## Notes and limitations
+
+- Windows 7 / 10 / 11 are the intended target systems. Compatibility of mobile printing may vary with the device, Windows version and printer driver.
+- IPP job completion records successful application-level submission, not verified physical printing. Windows spooler cancellation is not implemented via IPP.
+- The full IPP media, color, duplex and copies options are not yet synchronized with the printer driver.
+- An external PDF application must support `printto`; PDF queue names cannot be guaranteed.
+- No IPP authentication or TLS. Use only in a trusted LAN; do not expose RAW/HTTP/IPP ports publicly.
+
+The screenshots below are from v2.0 and may not show newer settings.
 
 ## English Screenshots
 
@@ -91,22 +130,19 @@ The screenshots below show a Japanese UI created by manually adding a custom `jp
 ## Download
 
 - Release page: [Releases](https://github.com/Terence0816/Windows-PrtEasyServer/releases)
-- Official `v2.0.0.0` build: [PrtEasyServer.exe](https://github.com/Terence0816/Windows-PrtEasyServer/releases/download/v2.0.0.0/PrtEasyServer.exe)
+- Latest published version: [Download from GitHub Releases](https://github.com/Terence0816/Windows-PrtEasyServer/releases/latest)
+- Previous `v2.0.0.0` build: [PrtEasyServer.exe](https://github.com/Terence0816/Windows-PrtEasyServer/releases/download/v2.0.0.0/PrtEasyServer.exe)
 - GitHub release assets show the current download count for the official build
 
 ## Search Keywords
 
-Windows RAW 9100 print server, native C++ print server, TCP/IP printer server, Windows network print server, local USB printer sharing, IP printer setup, no SMB printer sharing, custom language txt, Win32 print server
-
-## Credits
-
-Based on PrinterOne by xtieume.  
-Original project: https://github.com/xtieume/PrinterOne  
-Original Copyright (c) 2025 xtieume@gmail.com
+Apple AirPrint, Android IPP, Bonjour mDNS, source IP print queue, Windows RAW 9100 print server, native C++ print server, TCP/IP printer server, Windows network print server, local USB printer sharing, IP printer setup, no SMB printer sharing, custom language txt, Win32 print server
 
 ## License
 
 This repository is released under the MIT License. See [LICENSE](./LICENSE).
+
+Original project: [PrinterOne](https://github.com/xtieume/PrinterOne) — Copyright (c) 2025 xtieume@gmail.com.
 
 ---
 
@@ -114,9 +150,34 @@ This repository is released under the MIT License. See [LICENSE](./LICENSE).
 
 # 繁體中文
 
-PrtEasyServer 現在已改為原生 C++ 版本，是一個 Windows RAW 9100 網路印表機伺服器，可把本機 USB 印表機或已安裝在 Windows 上的印表機轉成 TCP/IP 網路印表機。使用者可透過標準 IP 連接埠安裝印表機，不需要使用 Windows 網芳或 SMB 印表機分享，也不需要碰到帳號密碼提示。
+PrtEasyServer 是輕量化的原生 C++ Windows 網路印表機伺服器，可把本機 USB 印表機或已安裝在 Windows 上的印表機轉成 TCP/IP 網路印表機。使用者可透過標準 IP 連接埠安裝印表機，不需要使用 Windows 網芳或 SMB 印表機分享，也不需要碰到帳號密碼提示。新版另整合 Apple AirPrint 與 Android IPP，讓行動裝置也能透過區域網路列印。
+
+> **版本 v2.1.2.0** — 整合 AirPrint／Android IPP、Windows 列印佇列來源 IP 顯示及完整 EXE 版本資訊。可從 [Releases](https://github.com/Terence0816/Windows-PrtEasyServer/releases) 下載已發佈版本。
 
 ## 版本更新紀錄
+
+### v2.1.2.0 — 列印來源 IP 辨識（2026-12-01）
+
+- Windows 列印佇列的文件名稱開頭顯示來源電腦 IP，例如 `192.168.1.55 - PrtEasyServer RAW Job`。
+- RAW／EMF、AirPrint URF、手機 JPEG／PNG 列印均使用該筆 TCP 連線的實際來源 IPv4，多台裝置同時列印也能各自辨識。
+- 手機列印送出結果的紀錄顯示來源 IP；PDF 透過外部閱讀器代印時，暫存檔名盡量加入 IP，佇列最終名稱仍由閱讀器決定。
+- 保留原有印表機設定及連接埠；分享主機更新後，原有 Windows 用戶端不用重新安裝印表機即可看到新工作名稱。
+- 補齊 Windows EXE 的詳細資料，包括檔案描述、檔案版本、產品版本、著作權、產品名稱與原始檔名；編譯時自動產生並驗證版本資訊。
+
+### v2.1.1.0 — AirPrint／Android IPP 整合
+
+自 v2.0.0.0 起的累積更新（整合 **APK.TW 網友 v60i 提供的 AirPrint 修改版**）：
+
+- 新增 Apple AirPrint／Android IPP 手機列印，透過 mDNS／Bonjour 在同一區域網路自動探索印表機。
+- 新增 URF（Apple Raster）、JPEG／PNG 的 Windows GDI/GDI+ 列印；PDF 使用已安裝閱讀器的 `printto` 功能。
+- 支援 IPP 列印、驗證工作、查詢印表機能力與列印工作；每筆成功提交的工作使用獨立工作 ID，記憶體保留最近最多 96 筆工作。
+- 設定新增「啟用 AirPrint／Android IPP」，預設開啟，修改後重新啟動伺服器即可套用。
+- 新增 EMF、Samsung QPDL／SPL 與 RAW 資料辨識，依據本機列印處理器所支援的資料型別自動選擇。
+- 安裝 TCP/IP 印表機時，若其列印處理器使用 WinPrint，嘗試將佇列最佳化為 RAW，並保留舊系統的 WMI 備援方式。
+- 改善驅動程式 ZIP 打包流程，遞迴統計壓縮檔中的檔案並偵測打包不完整。
+- 強化 HTTP 資料接收，支援 Content-Length、分塊傳輸及 100-continue；RAW 工作上限 256 MiB，HTTP／IPP 內容上限 64 MiB，同時連線上限 32 條，Socket 逾時 120 秒，手機轉譯採單工作處理。
+- 改善伺服器停止時的連線與工作執行緒回收，修正視窗紀錄訊息傳送失敗時的記憶體清理。
+- 新建防火牆允許規則限定私人網路，啟用手機列印時新增 mDNS（UDP 5353）規則。
 
 ### v2.0.0.0
 
@@ -157,6 +218,8 @@ PrtEasyServer 現在已改為原生 C++ 版本，是一個 Windows RAW 9100 網�
 - 支援 Windows 7 / 10 / 11
 - 主程式不再依賴 Python Runtime
 - 支援外部 `.txt` 自定義語言檔
+- 支援區域網路 Apple AirPrint／Android IPP 行動列印
+- Windows 列印佇列的文件名稱顯示來源 IP
 
 ## 儲存庫結構
 
@@ -164,7 +227,19 @@ PrtEasyServer 現在已改為原生 C++ 版本，是一個 Windows RAW 9100 網�
 - `assets/printer.ico`：原生資源檔使用的程式圖示
 - `assets/screenshots/`：README 畫面截圖
 
-目前 GitHub 儲存庫以原生 C++ 原始碼為主，未放入本機專用的輔助編譯批次檔，讓根目錄維持比較乾淨。
+## 完整原始碼編譯方式
+
+v2.1.2.0 完整原始碼包包含 `PrtEasyServer.sln`、`PrtEasyServer.vcxproj`、`build_win64.bat` 及 `tools/` 下的版本資源工具。安裝 Visual Studio 2022 或 Build Tools 的「使用 C++ 的桌面開發」及 Windows SDK。執行 `build_win64.bat`（輸出 `build\PrtEasyServer.exe`），或開啟方案，選擇 Release | x64 建置。更新前請先備份原有 EXE 與 config.json。
+
+## 使用注意事項與目前限制
+
+- 目標系統為 Windows 7／10／11；行動列印相容性可能因裝置、Windows 版本及印表機驅動而異。
+- IPP 工作完成表示程式已成功提交列印資料，不代表實體紙張已全部印出；目前未實作 IPP 遠端取消 Windows 列印工作。
+- 紙張、雙面、份數及黑白等完整 IPP 設定尚未與各印表機驅動同步。
+- PDF 需有支援 `printto` 的外部閱讀器，無法保證佇列顯示來源 IP。
+- 未提供 IPP 認證或 TLS，應僅在可信任的內網使用，請勿將 RAW／HTTP／IPP 服務暴露至外網。
+
+以下圖片為 v2.0 版畫面，可能未包含新版設定。
 
 ## 中文畫面
 
@@ -199,19 +274,16 @@ PrtEasyServer 現在已改為原生 C++ 版本，是一個 Windows RAW 9100 網�
 ## 下載
 
 - 版本下載頁面：[Releases](https://github.com/Terence0816/Windows-PrtEasyServer/releases)
-- 正式版 `v2.0.0.0`：[PrtEasyServer.exe](https://github.com/Terence0816/Windows-PrtEasyServer/releases/download/v2.0.0.0/PrtEasyServer.exe)
+- 最新已發佈版本：[前往 GitHub 下載](https://github.com/Terence0816/Windows-PrtEasyServer/releases/latest)
+- 舊版 `v2.0.0.0`：[PrtEasyServer.exe](https://github.com/Terence0816/Windows-PrtEasyServer/releases/download/v2.0.0.0/PrtEasyServer.exe)
 - GitHub 發行頁右側可查看目前的下載次數
 
 ## 搜尋關鍵字
 
-Windows RAW 9100 印表機伺服器、C++ 印表機伺服器、TCP/IP 印表機伺服器、Windows 網路印表機伺服器、USB 印表機分享、IP 印表機安裝、自定義語言 txt、無 SMB 分享、Win32 印表機分享
-
-## 原作與致謝
-
-本專案基於 PrinterOne 修改而成。  
-原始專案：https://github.com/xtieume/PrinterOne  
-Original Copyright (c) 2025 xtieume@gmail.com
+Apple AirPrint、Android IPP、Bonjour mDNS、來源 IP 列印佇列、Windows RAW 9100 印表機伺服器、C++ 印表機伺服器、TCP/IP 印表機伺服器、Windows 網路印表機伺服器、USB 印表機分享、IP 印表機安裝、自定義語言 txt、無 SMB 分享、Win32 印表機分享
 
 ## 授權
 
-本儲存庫目前使用 MIT License，詳見 [LICENSE](./LICENSE)。
+本儲存庫使用 MIT License，詳見 [LICENSE](./LICENSE)。
+
+原始專案：[PrinterOne](https://github.com/xtieume/PrinterOne) — Copyright (c) 2025 xtieume@gmail.com。
