@@ -1,6 +1,7 @@
 #include "printer_server.h"
 
 #include "localization.h"
+#include "mdns_guard.h"
 
 #include <objidl.h>
 #include <gdiplus.h>
@@ -8,6 +9,7 @@
 #include <climits>
 #include <cctype>
 #include <cstring>
+#include <random>
 
 namespace {
 
@@ -369,11 +371,12 @@ void AppendDnsRecord(std::string& output,
                      const std::string& name,
                      unsigned short type,
                      unsigned short recordClass,
-                     const std::string& data) {
+                     const std::string& data,
+                     bool legacy = false) {
     AppendDnsName(output, name);
     AppendDnsU16(output, type);
-    AppendDnsU16(output, recordClass);
-    AppendDnsU32(output, 120);
+    AppendDnsU16(output, legacy ? (recordClass & 0x7fff) : recordClass);
+    AppendDnsU32(output, legacy ? 10 : 120);
     AppendDnsU16(output, static_cast<unsigned short>(data.size()));
     output.append(data);
 }
@@ -396,15 +399,12 @@ std::string MakePrinterUuid(const WebPrinterEntry& entry) {
     return uuid;
 }
 
-std::string MakeMdnsResponse(const WebPrinterEntry& entry, int webPort, const std::string& browseService) {
-    std::string packet;
-    AppendDnsU16(packet, 0);
-    AppendDnsU16(packet, 0x8400);
-    AppendDnsU16(packet, 0);
-    AppendDnsU16(packet, 1);
-    AppendDnsU16(packet, 0);
-    AppendDnsU16(packet, 3);
-
+std::string MakeMdnsResponse(const WebPrinterEntry& entry,
+                             int webPort,
+                             const std::string& browseService,
+                             const mdns::Question* question = nullptr,
+                             bool legacy = false,
+                             std::uint16_t queryId = 0) {
     const std::string safeName = ReplaceAll(WideToUtf8(entry.printerName), ".", "_");
     const bool flagship = browseService == "_printer._tcp.local";
     const std::string instance = safeName + (flagship ? "._printer._tcp.local" : "._ipp._tcp.local");
@@ -413,7 +413,6 @@ std::string MakeMdnsResponse(const WebPrinterEntry& entry, int webPort, const st
 
     std::string ptr;
     AppendDnsName(ptr, instance);
-    AppendDnsRecord(packet, browseService, 12, 1, ptr);
 
     // Apple 會檢查 PTR 的附加記錄；每台分開回覆也可避免多印表機時 UDP 封包被分割。
     std::string srv;
@@ -421,7 +420,6 @@ std::string MakeMdnsResponse(const WebPrinterEntry& entry, int webPort, const st
     AppendDnsU16(srv, 0);
     AppendDnsU16(srv, flagship ? 0 : static_cast<unsigned short>(webPort));
     AppendDnsName(srv, host);
-    AppendDnsRecord(packet, instance, 33, 0x8001, srv);
 
     std::string txt;
     if (!flagship) {
@@ -438,71 +436,108 @@ std::string MakeMdnsResponse(const WebPrinterEntry& entry, int webPort, const st
             txt.append(value, 0, std::min<std::size_t>(value.size(), 255));
         }
     }
-    AppendDnsRecord(packet, instance, 16, 0x8001, txt);
 
     std::string address(4, '\0');
     IN_ADDR ipv4{};
     if (::InetPtonA(AF_INET, WideToUtf8(entry.hostIp).c_str(), &ipv4) == 1) {
         std::memcpy(&address[0], &ipv4, 4);
     }
-    AppendDnsRecord(packet, host, 1, 0x8001, address);
+    // Answer the actual question. Browse replies retain PTR + SRV/TXT/A;
+    // directed instance queries answer SRV/TXT with the address as additional.
+    const bool direct = question && question->instance;
+    const bool wantSrv = direct && (question->type == mdns::kSrv || question->type == mdns::kAny);
+    const bool wantTxt = direct && (question->type == mdns::kTxt || question->type == mdns::kAny);
+    std::string answers;
+    std::string additional;
+    unsigned short answerCount = 0;
+    unsigned short additionalCount = 0;
+    if (!direct) {
+        AppendDnsRecord(answers, browseService, mdns::kPtr, 1, ptr, legacy);
+        ++answerCount;
+    }
+    AppendDnsRecord(wantSrv ? answers : additional, instance, mdns::kSrv, 0x8001, srv, legacy);
+    if (wantSrv) ++answerCount; else ++additionalCount;
+    AppendDnsRecord(wantTxt ? answers : additional, instance, mdns::kTxt, 0x8001, txt, legacy);
+    if (wantTxt) ++answerCount; else ++additionalCount;
+    AppendDnsRecord(additional, host, 1, 0x8001, address, legacy);
+    ++additionalCount;
+
+    std::string packet;
+    AppendDnsU16(packet, legacy ? queryId : 0);
+    AppendDnsU16(packet, 0x8400);
+    AppendDnsU16(packet, legacy && question ? 1 : 0);
+    AppendDnsU16(packet, answerCount);
+    AppendDnsU16(packet, 0);
+    AppendDnsU16(packet, additionalCount);
+    if (legacy && question) {
+        AppendDnsName(packet, question->wireName);
+        AppendDnsU16(packet, question->type);
+        AppendDnsU16(packet, question->qclass);
+    }
+    packet += answers;
+    packet += additional;
     return packet;
 }
 
-std::wstring FindLocalIPv4ForPeer(const sockaddr_in& peer) {
+struct MdnsInterface {
+    IN_ADDR address{};
+    unsigned int prefix = 0;
+};
+
+std::vector<MdnsInterface> EnumerateMdnsInterfaces() {
     ULONG size = 0;
     const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
-    ::GetAdaptersAddresses(AF_INET, flags, nullptr, nullptr, &size);
+    if (::GetAdaptersAddresses(AF_INET, flags, nullptr, nullptr, &size) != ERROR_BUFFER_OVERFLOW || size == 0) return {};
     std::vector<unsigned char> buffer(size);
-    auto* adapters = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
-    if (::GetAdaptersAddresses(AF_INET, flags, nullptr, adapters, &size) != NO_ERROR) return GetLocalIPv4Address();
-
-    const ULONG peerAddress = ntohl(peer.sin_addr.s_addr);
-    for (auto* adapter = adapters; adapter != nullptr; adapter = adapter->Next) {
-        if (adapter->OperStatus != IfOperStatusUp || adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
-        for (auto* unicast = adapter->FirstUnicastAddress; unicast != nullptr; unicast = unicast->Next) {
-            if (!unicast->Address.lpSockaddr || unicast->Address.lpSockaddr->sa_family != AF_INET) continue;
-            const auto* local = reinterpret_cast<const sockaddr_in*>(unicast->Address.lpSockaddr);
-            const ULONG localAddress = ntohl(local->sin_addr.s_addr);
-            const ULONG prefix = std::min<ULONG>(unicast->OnLinkPrefixLength, 32);
-            const ULONG mask = prefix == 0 ? 0 : (0xFFFFFFFFUL << (32 - prefix));
-            if ((peerAddress & mask) != (localAddress & mask)) continue;
-            wchar_t text[64] = {};
-            if (::InetNtopW(AF_INET, &local->sin_addr, text, _countof(text))) return text;
-        }
+    ULONG status = ERROR_BUFFER_OVERFLOW;
+    for (int attempt = 0; attempt < 3 && status == ERROR_BUFFER_OVERFLOW; ++attempt) {
+        buffer.resize(size);
+        status = ::GetAdaptersAddresses(AF_INET, flags, nullptr,
+            reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()), &size);
     }
-    return GetLocalIPv4Address();
-}
-
-std::vector<IN_ADDR> EnumerateLocalIPv4Addresses() {
-    ULONG size = 0;
-    const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
-    ::GetAdaptersAddresses(AF_INET, flags, nullptr, nullptr, &size);
-    std::vector<unsigned char> buffer(size);
+    if (status != NO_ERROR) return {};
+    std::vector<MdnsInterface> result;
     auto* adapters = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
-    std::vector<IN_ADDR> result;
-    if (::GetAdaptersAddresses(AF_INET, flags, nullptr, adapters, &size) != NO_ERROR) return result;
     for (auto* adapter = adapters; adapter != nullptr; adapter = adapter->Next) {
-        if (adapter->OperStatus != IfOperStatusUp || adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+        // Do not broadcast discovery over loopback, tunnels or interfaces
+        // that explicitly do not support multicast. Valid virtual LANs can
+        // still be used, rather than guessing from a localized adapter name.
+        if (adapter->OperStatus != IfOperStatusUp ||
+            adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK ||
+            adapter->IfType == IF_TYPE_TUNNEL ||
+            (adapter->Flags & IP_ADAPTER_NO_MULTICAST)) continue;
         for (auto* unicast = adapter->FirstUnicastAddress; unicast != nullptr; unicast = unicast->Next) {
             if (!unicast->Address.lpSockaddr || unicast->Address.lpSockaddr->sa_family != AF_INET) continue;
             const IN_ADDR address = reinterpret_cast<const sockaddr_in*>(unicast->Address.lpSockaddr)->sin_addr;
             const ULONG hostOrder = ntohl(address.s_addr);
-            if ((hostOrder >> 24) == 127 || (hostOrder >> 16) == 0xA9FE) continue;
-            const auto duplicate = std::find_if(result.begin(), result.end(), [&address](const IN_ADDR& existing) {
-                return existing.s_addr == address.s_addr;
+            const unsigned int prefix = unicast->OnLinkPrefixLength;
+            if (!hostOrder || (hostOrder >> 24) == 127 || (hostOrder >> 16) == 0xA9FE ||
+                (hostOrder >> 28) >= 14 || prefix == 0 || prefix > 32) continue;
+            const auto duplicate = std::find_if(result.begin(), result.end(), [&address](const MdnsInterface& existing) {
+                return existing.address.s_addr == address.s_addr;
             });
-            if (duplicate == result.end()) result.push_back(address);
+            if (duplicate == result.end()) result.push_back({address, prefix});
         }
     }
     return result;
 }
 
-std::string RequestedMdnsService(const std::string& query) {
-    if (query.find("_universal") != std::string::npos) return "_universal._sub._ipp._tcp.local";
-    if (query.find("_print") != std::string::npos && query.find("_sub") != std::string::npos) return "_print._sub._ipp._tcp.local";
-    if (query.find("_printer") != std::string::npos) return "_printer._tcp.local";
-    return "_ipp._tcp.local";
+const MdnsInterface* MatchMdnsInterface(const std::vector<MdnsInterface>& interfaces, const sockaddr_in& peer) {
+    const std::uint32_t peerAddress = ntohl(peer.sin_addr.s_addr);
+    if (!peerAddress || (peerAddress >> 28) >= 14) return nullptr;
+    const MdnsInterface* best = nullptr;
+    for (const auto& iface : interfaces) {
+        if (!mdns::MatchesSubnet(ntohl(iface.address.s_addr), iface.prefix, peerAddress)) continue;
+        if (!best || iface.prefix > best->prefix) best = &iface;
+    }
+    return best;
+}
+
+std::string MdnsInstanceName(const WebPrinterEntry& entry, const std::string& service) {
+    // Match the same sanitized instance label that MakeMdnsResponse advertises.
+    std::string label = ReplaceAll(WideToUtf8(entry.printerName), ".", "_");
+    if (label.size() > 63) label.resize(63);
+    return mdns::LowerAscii(label + "." + service);
 }
 
 std::string ReadIppStringAttribute(const std::string& body, const std::string& wantedName, std::size_t* documentOffset) {
@@ -1328,10 +1363,6 @@ void PrinterServer::Stop() {
     if (httpThread_.joinable()) {
         httpThread_.join();
     }
-    if (mdnsSocket_ != INVALID_SOCKET) {
-        ::closesocket(mdnsSocket_);
-        mdnsSocket_ = INVALID_SOCKET;
-    }
     if (mdnsThread_.joinable()) {
         mdnsThread_.join();
     }
@@ -1779,12 +1810,29 @@ void PrinterServer::MdnsLoop() {
                    L"AirPrint 探索無法建立 mDNS socket。"));
         return;
     }
-    mdnsSocket_ = socketHandle;
+    // This worker owns its socket. Stop() sets stopRequested_ and joins
+    // the worker instead of closing its handle from another thread.
+    struct SocketCloser {
+        SOCKET handle;
+        ~SocketCloser() { ::closesocket(handle); }
+    } closer{socketHandle};
     BOOL reuse = TRUE;
     ::setsockopt(socketHandle, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+    // Keep Windows multicast loopback enabled: disabling it on a receiving
+    // socket also suppresses legitimate local queriers. ParseQuery rejects
+    // every response, so self-loop and cross-host feedback are both broken.
+    DWORD ttl = 255;
+    ::setsockopt(socketHandle, IPPROTO_IP, IP_MULTICAST_TTL,
+                 reinterpret_cast<const char*>(&ttl), sizeof(ttl));
     DWORD receiveTimeout = 1000;
-    ::setsockopt(socketHandle, SOL_SOCKET, SO_RCVTIMEO,
-                 reinterpret_cast<const char*>(&receiveTimeout), sizeof(receiveTimeout));
+    if (::setsockopt(socketHandle, SOL_SOCKET, SO_RCVTIMEO,
+                 reinterpret_cast<const char*>(&receiveTimeout), sizeof(receiveTimeout)) != 0 ||
+        ::setsockopt(socketHandle, SOL_SOCKET, SO_SNDTIMEO,
+                 reinterpret_cast<const char*>(&receiveTimeout), sizeof(receiveTimeout)) != 0) {
+        Log(UiText(L"AirPrint discovery could not set socket timeouts.",
+                   L"AirPrint 探索無法設定 socket 逾時。"));
+        return;
+    }
 
     sockaddr_in bindAddress{};
     bindAddress.sin_family = AF_INET;
@@ -1793,23 +1841,24 @@ void PrinterServer::MdnsLoop() {
     if (::bind(socketHandle, reinterpret_cast<sockaddr*>(&bindAddress), sizeof(bindAddress)) != 0) {
         Log(UiText(L"AirPrint discovery could not bind UDP port 5353.",
                    L"AirPrint 探索無法綁定 UDP 5353 連接埠。"));
-        ::closesocket(socketHandle);
-        mdnsSocket_ = INVALID_SOCKET;
         return;
     }
 
-    std::vector<IN_ADDR> localAddresses = EnumerateLocalIPv4Addresses();
-    if (localAddresses.empty()) {
-        IN_ADDR fallback{};
-        if (::InetPtonW(AF_INET, GetLocalIPv4Address().c_str(), &fallback) == 1) localAddresses.push_back(fallback);
-    }
-    for (const IN_ADDR& address : localAddresses) {
-        // mDNS 是連結區域協定，必須逐張網卡加入群組，不能只依 Windows 的預設路由。
+    std::vector<MdnsInterface> interfaces;
+    for (const auto& iface : EnumerateMdnsInterfaces()) {
         ip_mreq membership{};
         ::InetPtonA(AF_INET, "224.0.0.251", &membership.imr_multiaddr);
-        membership.imr_interface = address;
-        ::setsockopt(socketHandle, IPPROTO_IP, IP_ADD_MEMBERSHIP,
-                     reinterpret_cast<const char*>(&membership), sizeof(membership));
+        membership.imr_interface = iface.address;
+        // Only announce and respond on interfaces where the membership succeeded.
+        if (::setsockopt(socketHandle, IPPROTO_IP, IP_ADD_MEMBERSHIP,
+                         reinterpret_cast<const char*>(&membership), sizeof(membership)) == 0) {
+            interfaces.push_back(iface);
+        }
+    }
+    if (interfaces.empty()) {
+        Log(UiText(L"AirPrint discovery: no eligible IPv4 multicast interface.",
+                   L"AirPrint 探索：沒有可用的 IPv4 多播網路介面。"));
+        return; // Local guard closes the socket.
     }
 
     sockaddr_in multicast{};
@@ -1817,25 +1866,46 @@ void PrinterServer::MdnsLoop() {
     multicast.sin_port = htons(5353);
     ::InetPtonA(AF_INET, "224.0.0.251", &multicast.sin_addr);
 
+    mdns::PacketBudget budget;
+    using Clock = mdns::PacketBudget::Clock;
+    // Global packet cap includes unsolicited announcements, all printers,
+    // all interfaces, multicast replies and unicast replies.
+    const auto sendPacket = [&](const std::string& packet, const sockaddr_in& target) {
+        while (!stopRequested_) {
+            if (budget.TryAcquire(Clock::now())) {
+                ::sendto(socketHandle, packet.data(), static_cast<int>(packet.size()), 0,
+                         reinterpret_cast<const sockaddr*>(&target), sizeof(target));
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+    };
+    const auto selectInterface = [&](const IN_ADDR& address) {
+        return ::setsockopt(socketHandle, IPPROTO_IP, IP_MULTICAST_IF,
+                     reinterpret_cast<const char*>(&address), sizeof(address)) == 0;
+    };
+
     const std::vector<WebPrinterEntry> initialEntries = BuildWebEntries();
-    for (const IN_ADDR& address : localAddresses) {
-        ::setsockopt(socketHandle, IPPROTO_IP, IP_MULTICAST_IF,
-                     reinterpret_cast<const char*>(&address), sizeof(address));
+    for (const auto& iface : interfaces) {
+        if (stopRequested_) return;
+        if (!selectInterface(iface.address)) continue;
         wchar_t addressText[64] = {};
-        if (!::InetNtopW(AF_INET, &address, addressText, _countof(addressText))) continue;
+        if (!::InetNtopW(AF_INET, &iface.address, addressText, _countof(addressText))) continue;
         for (WebPrinterEntry entry : initialEntries) {
+            if (stopRequested_) return;
             entry.hostIp = addressText;
-            const std::string initial = MakeMdnsResponse(entry, GetWebPort(), "_ipp._tcp.local");
-            ::sendto(socketHandle, initial.data(), static_cast<int>(initial.size()), 0,
-                     reinterpret_cast<sockaddr*>(&multicast), sizeof(multicast));
-            const std::string universal = MakeMdnsResponse(entry, GetWebPort(), "_universal._sub._ipp._tcp.local");
-            ::sendto(socketHandle, universal.data(), static_cast<int>(universal.size()), 0,
-                     reinterpret_cast<sockaddr*>(&multicast), sizeof(multicast));
+            sendPacket(MakeMdnsResponse(entry, GetWebPort(), mdns::kIpp), multicast);
+            sendPacket(MakeMdnsResponse(entry, GetWebPort(), mdns::kUniversal), multicast);
         }
     }
     Log(UiText(L"AirPrint and Android IPP discovery is active.",
                L"AirPrint 與 Android IPP 自動探索已啟用。"));
 
+    // Coalesce repeated multicast browse queries for the same service/interface.
+    // The key space is bounded to the joined interfaces and four browse services.
+    std::map<std::pair<ULONG, std::string>, Clock::time_point> lastBrowse;
+    std::mt19937 rng(static_cast<unsigned int>(Clock::now().time_since_epoch().count()));
+    std::uniform_int_distribution<int> delayMs(20, 120);
     char buffer[2048] = {};
     while (!stopRequested_) {
         sockaddr_in sender{};
@@ -1846,25 +1916,44 @@ void PrinterServer::MdnsLoop() {
             if (!stopRequested_) std::this_thread::sleep_for(std::chrono::milliseconds(50));
             continue;
         }
-        const std::string query(buffer, buffer + received);
-        if (query.find("_ipp") == std::string::npos && query.find("_print") == std::string::npos) {
-            continue;
+        if (stopRequested_ || sender.sin_family != AF_INET || sender.sin_port == 0) continue;
+        mdns::Query query;
+        // Crucial Issue #7 fix: QR=1 and invalid DNS messages are dropped
+        // before building any entries or generating any response.
+        if (!mdns::ParseQuery(std::string_view(buffer, static_cast<std::size_t>(received)), query)) continue;
+        const MdnsInterface* iface = MatchMdnsInterface(interfaces, sender);
+        if (!iface) continue; // Link-local only, never fall back to an unrelated NIC.
+        wchar_t addressText[64] = {};
+        if (!::InetNtopW(AF_INET, &iface->address, addressText, _countof(addressText))) continue;
+        const bool legacy = ntohs(sender.sin_port) != 5353;
+        // One random delay for the shared multicast responses in this query.
+        if (!legacy && std::any_of(query.questions.begin(), query.questions.end(),
+                                 [](const mdns::Question& q) { return !q.unicast; })) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(delayMs(rng)));
         }
+        if (stopRequested_) break;
         std::vector<WebPrinterEntry> entries = BuildWebEntries();
-        const std::wstring replyIp = FindLocalIPv4ForPeer(sender);
-        const std::string service = RequestedMdnsService(query);
-        IN_ADDR replyAddress{};
-        const bool hasReplyAddress = ::InetPtonW(AF_INET, replyIp.c_str(), &replyAddress) == 1;
-        if (hasReplyAddress) {
-            ::setsockopt(socketHandle, IPPROTO_IP, IP_MULTICAST_IF,
-                         reinterpret_cast<const char*>(&replyAddress), sizeof(replyAddress));
-        }
-        for (WebPrinterEntry& entry : entries) {
-            // 回覆與手機同網段的位址，避免公告到 WSL、VMware 或 VPN 的虛擬網卡。
-            entry.hostIp = replyIp;
-            const std::string response = MakeMdnsResponse(entry, GetWebPort(), service);
-            ::sendto(socketHandle, response.data(), static_cast<int>(response.size()), 0,
-                     reinterpret_cast<sockaddr*>(&multicast), sizeof(multicast));
+        for (auto& entry : entries) entry.hostIp = addressText;
+        for (const auto& question : query.questions) {
+            if (stopRequested_) break;
+            const bool unicast = legacy || question.unicast;
+            if (!unicast) {
+                if (!selectInterface(iface->address)) continue;
+                if (!question.instance) {
+                    const auto key = std::make_pair(iface->address.s_addr, question.service);
+                    const auto now = Clock::now();
+                    const auto last = lastBrowse.find(key);
+                    if (last != lastBrowse.end() && now - last->second < std::chrono::seconds(1)) continue;
+                    lastBrowse[key] = now;
+                }
+            }
+            const sockaddr_in& target = unicast ? sender : multicast;
+            for (const WebPrinterEntry& entry : entries) {
+                if (stopRequested_) break;
+                if (question.instance && MdnsInstanceName(entry, question.service) != question.name) continue;
+                sendPacket(MakeMdnsResponse(entry, GetWebPort(), question.service,
+                             &question, legacy, query.id), target);
+            }
         }
     }
 }

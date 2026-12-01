@@ -81,7 +81,7 @@ std::wstring JoinIntegerList(const std::vector<int>& values) {
 std::wstring BuildAboutText(bool traditionalChinese) {
     if (traditionalChinese) {
         return L"PrtEasyServer - Windows 網路印表機伺服器\r\n"
-               L"版本 2.1.2.0\r\n"
+               L"版本 2.1.3.0\r\n"
                L"Copyright (c) 2026 Terence0816\r\n"
                L"GitHub: https://github.com/Terence0816/Windows-PrtEasyServer\r\n\r\n"
                L"基於 PrinterOne 修改：\r\n"
@@ -92,7 +92,7 @@ std::wstring BuildAboutText(bool traditionalChinese) {
     }
 
     return L"PrtEasyServer - Windows Network Print Server\r\n"
-           L"Version 2.1.2.0\r\n"
+           L"Version 2.1.3.0\r\n"
            L"Copyright (c) 2026 Terence0816\r\n"
            L"GitHub: https://github.com/Terence0816/Windows-PrtEasyServer\r\n\r\n"
            L"Based on PrinterOne:\r\n"
@@ -105,7 +105,7 @@ std::wstring BuildAboutText(bool traditionalChinese) {
 std::wstring BuildLegacyAboutText(bool traditionalChinese) {
     if (traditionalChinese) {
         return L"PrtEasyServer - Windows 網路印表機伺服器\r\n"
-               L"版本 2.1.2.0\r\n"
+               L"版本 2.1.3.0\r\n"
                L"Copyright (c) 2026 Terence0816\r\n"
                L"GitHub: https://github.com/Terence0816/Windows-PrtEasyServer\r\n\r\n"
                L"基於 PrinterOne 修改：\r\n"
@@ -116,7 +116,7 @@ std::wstring BuildLegacyAboutText(bool traditionalChinese) {
     }
 
     return L"PrtEasyServer - Windows Network Print Server\r\n"
-           L"Version 2.1.2.0\r\n"
+           L"Version 2.1.3.0\r\n"
            L"Copyright (c) 2026 Terence0816\r\n"
            L"GitHub: https://github.com/Terence0816/Windows-PrtEasyServer\r\n\r\n"
            L"Based on PrinterOne:\r\n"
@@ -129,7 +129,7 @@ std::wstring BuildLegacyAboutText(bool traditionalChinese) {
 std::wstring BuildLegacyAboutTextEscaped(bool traditionalChinese) {
     if (traditionalChinese) {
         return L"PrtEasyServer - Windows \u7db2\u8def\u5370\u8868\u6a5f\u4f3a\u670d\u5668\r\n"
-               L"\u7248\u672c 2.1.2.0\r\n"
+               L"\u7248\u672c 2.1.3.0\r\n"
                L"Copyright (c) 2026 Terence0816\r\n"
                L"GitHub: https://github.com/Terence0816/Windows-PrtEasyServer\r\n\r\n"
                L"\u57fa\u65bc PrinterOne \u4fee\u6539\uff1a\r\n"
@@ -140,7 +140,7 @@ std::wstring BuildLegacyAboutTextEscaped(bool traditionalChinese) {
     }
 
     return L"PrtEasyServer - Windows Network Print Server\r\n"
-           L"Version 2.1.2.0\r\n"
+           L"Version 2.1.3.0\r\n"
            L"Copyright (c) 2026 Terence0816\r\n"
            L"GitHub: https://github.com/Terence0816/Windows-PrtEasyServer\r\n\r\n"
            L"Based on PrinterOne:\r\n"

@@ -133,7 +133,6 @@ private:
     SOCKET httpSocket_ = INVALID_SOCKET;
     std::thread httpThread_;
     std::thread driverThread_;
-    SOCKET mdnsSocket_ = INVALID_SOCKET;
     std::thread mdnsThread_;
     mutable std::mutex mobilePrintMutex_;
     mutable std::mutex mobileJobsMutex_;
